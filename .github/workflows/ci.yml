@@ -1,0 +1,135 @@
+name: CI
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-and-lint:
+    name: no_std, Clippy & Rustdoc
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            verification -> verification/target
+
+      - name: Check pure no_std build
+        run: |
+          cargo check --no-default-features
+          cargo check --no-default-features --features stream
+          cargo check --no-default-features --features postcard
+
+      - name: Clippy across feature matrix
+        run: |
+          cargo clippy --all-targets --no-default-features -- -D warnings
+          cargo clippy --all-targets --features std -- -D warnings
+          cargo clippy --all-targets --features sim,std -- -D warnings
+          cargo clippy --all-targets --features stream -- -D warnings
+          cargo clippy --all-targets --features postcard -- -D warnings
+          cargo clippy --all-targets --features serde-json -- -D warnings
+          cargo clippy --all-targets --all-features -- -D warnings
+          RUSTFLAGS="--cfg loom" cargo clippy --all-features --lib --test loom_production -- -D warnings
+          cargo clippy --manifest-path verification/Cargo.toml --all-targets -- -D warnings
+
+      - name: Rustdoc check
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: |
+          cargo doc --no-default-features --no-deps
+          cargo doc --features std --no-deps
+          cargo doc --all-features --no-deps
+
+  dst:
+    name: Core DST (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run Core DST (sim,std)
+        run: cargo test --features sim,std
+
+      - name: Run Core DST (all features)
+        run: cargo test --all-features
+
+  formal-verification:
+    name: Stateright, Loom, Chaos DST & Parser Fuzz
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            verification -> verification/target
+
+      - name: Run Stateright exhaustive BFS models (21 models)
+        run: cargo test --manifest-path verification/Cargo.toml --test stateright_models --release
+
+      - name: Run standalone Loom DPOR proofs (4 proofs)
+        run: cargo test --manifest-path verification/Cargo.toml --test loom_concurrency --release
+
+      - name: Run zero-drift production Loom DPOR proofs (6 proofs)
+        env:
+          RUSTFLAGS: "--cfg loom"
+        run: cargo test --all-features --test loom_production --release
+
+      - name: Run Chaos DST & Streaming Chaos DST (200 seeds)
+        env:
+          CHAOS_SEEDS: "200"
+        run: |
+          cargo test --manifest-path verification/Cargo.toml --test chaos_dst --release
+          cargo test --manifest-path verification/Cargo.toml --test chaos_stream_dst --release
+
+      - name: Run hostile-input parser fuzz & property suites (200 seeds)
+        env:
+          CHAOS_SEEDS: "200"
+        run: cargo test --manifest-path verification/Cargo.toml --test parser_fuzz --release
+
+  kani-proofs:
+    name: Kani Bounded SMT Proofs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Run Kani proofs
+        uses: model-checking/kani-github-action@v1
+        with:
+          kani-version: "0.68.0"
+          args: "--all-features --output-format=terse -j 4"
+
+  msrv:
+    name: MSRV (1.92)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.92.0
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check MSRV
+        run: |
+          cargo check --no-default-features
+          cargo check --all-features

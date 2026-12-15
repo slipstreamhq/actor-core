@@ -1,0 +1,915 @@
+//! Deterministic partitioning and single-shard per-entity actor regions with
+//! lazy activation and race-free idle passivation.
+
+use alloc::{
+    boxed::Box,
+    collections::{BTreeMap, VecDeque},
+    format,
+    rc::Rc,
+    string::String,
+    vec::Vec,
+};
+use core::{
+    cell::RefCell,
+    fmt,
+    future::poll_fn,
+    hash::{Hash, Hasher},
+    task::{Poll, Waker},
+    time::Duration,
+};
+
+use crate::{
+    actor::{Actor, ShardServices},
+    error::{AskError, ExitReason, SendError, ShardError, TrySendError},
+    id::{ActorIdGenerator, NodeId, ShardId},
+    mailbox::{MailboxConfig, MailboxMetrics, local_mailbox},
+    observer::{
+        ActorSysStatus, EntityLifecycleState, EntityObserverEntry, MAX_OBSERVER_TOP_ENTRIES,
+        RegionObserverSnapshot,
+    },
+    refs::LocalRef,
+    reply::{ReplyChannel, ReplyTo},
+    runner::{PollBoundary, RunnerHooks, run_actor},
+    runtime::{ActorRuntime, timeout},
+    supervision::{ActorConfig, SupervisionStrategy},
+    trace::{TraceContext, current_trace_context},
+};
+
+/// Maps an entity identifier `Id` to its owning [`ShardId`] in `0..num_shards`.
+pub trait Partitioner<Id>: Clone + 'static {
+    /// Computes the owning shard for `id` given `num_shards` (`>= 1`).
+    fn shard_for(&self, id: &Id, num_shards: usize) -> ShardId;
+}
+
+/// Deterministic 64-bit FNV-1a hasher ensuring identical shard routing across
+/// shards and cluster nodes (unlike randomized `std` hashers).
+struct Fnv1aHasher(u64);
+
+impl Fnv1aHasher {
+    const OFFSET_BASIS: u64 = 0xcbf29ce484222325;
+    const PRIME: u64 = 0x100000001b3;
+
+    #[inline]
+    const fn new() -> Self {
+        Self(Self::OFFSET_BASIS)
+    }
+}
+
+impl Hasher for Fnv1aHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 ^= u64::from(byte);
+            self.0 = self.0.wrapping_mul(Self::PRIME);
+        }
+    }
+}
+
+/// Default deterministic hash partitioner for any `Id: Hash`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HashPartitioner;
+
+impl<Id: Hash> Partitioner<Id> for HashPartitioner {
+    #[inline]
+    fn shard_for(&self, id: &Id, num_shards: usize) -> ShardId {
+        assert!(num_shards > 0, "num_shards must be at least 1");
+        let mut hasher = Fnv1aHasher::new();
+        id.hash(&mut hasher);
+        ShardId((hasher.finish() as usize % num_shards) as u16)
+    }
+}
+
+/// Configuration for per-entity actors managed by a [`LocalShardRegion`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EntityConfig {
+    /// Per-entity mailbox configuration (lazy-allocating by default).
+    pub mailbox: MailboxConfig,
+    /// Supervision strategy applied if an individual entity actor fails.
+    pub supervision: SupervisionStrategy,
+    /// Optional idle timeout after which an entity passivates cleanly.
+    pub idle_passivation: Option<Duration>,
+    /// Optional per-shard active-entity cap triggering LRU passivation when exceeded.
+    pub max_entities: Option<usize>,
+    /// Maximum messages buffered per entity while it is mid-passivation.
+    pub max_passivating_buffer: usize,
+}
+
+impl Default for EntityConfig {
+    fn default() -> Self {
+        Self {
+            mailbox: MailboxConfig::default(),
+            supervision: SupervisionStrategy::Stop,
+            idle_passivation: None,
+            max_entities: None,
+            max_passivating_buffer: 64,
+        }
+    }
+}
+
+impl EntityConfig {
+    /// Sets the per-entity mailbox configuration.
+    #[inline]
+    pub const fn with_mailbox(mut self, mailbox: MailboxConfig) -> Self {
+        self.mailbox = mailbox;
+        self
+    }
+
+    /// Sets the per-entity supervision strategy.
+    #[inline]
+    pub const fn with_supervision(mut self, supervision: SupervisionStrategy) -> Self {
+        self.supervision = supervision;
+        self
+    }
+
+    /// Enables idle passivation after `duration` of inactivity.
+    #[inline]
+    pub const fn with_idle_passivation(mut self, duration: Option<Duration>) -> Self {
+        self.idle_passivation = duration;
+        self
+    }
+
+    /// Caps the maximum number of concurrently active entities per shard,
+    /// passivating least-recently-used entities when exceeded (`Some(0)` is clamped to `Some(1)`).
+    #[inline]
+    pub const fn with_max_entities(mut self, limit: Option<usize>) -> Self {
+        self.max_entities = match limit {
+            Some(0) => Some(1),
+            other => other,
+        };
+        self
+    }
+
+    /// Returns the effective per-shard active-entity cap (`>= 1` when set).
+    #[inline]
+    pub const fn effective_max_entities(&self) -> Option<usize> {
+        match self.max_entities {
+            Some(0) => Some(1),
+            other => other,
+        }
+    }
+
+    /// Caps how many messages may buffer while an entity is completing async `on_stop`.
+    #[inline]
+    pub fn with_max_passivating_buffer(mut self, limit: usize) -> Self {
+        self.max_passivating_buffer = limit.max(1);
+        self
+    }
+
+    /// Effective passivating buffer cap, bounded by mailbox capacity so buffered
+    /// messages always flush synchronously into a reactivated entity in strict FIFO order.
+    #[inline]
+    pub fn effective_passivating_buffer(&self) -> usize {
+        self.max_passivating_buffer
+            .max(1)
+            .min(self.mailbox.effective_capacity())
+    }
+}
+
+enum EntitySlot<M> {
+    Active {
+        addr: LocalRef<M>,
+        last_access: u64,
+    },
+    Passivating {
+        pending: VecDeque<(M, Option<TraceContext>)>,
+        waiters: Vec<Waker>,
+    },
+}
+
+struct RegionInner<Id, A, F, R, B>
+where
+    A: Actor,
+{
+    id_gen: Rc<ActorIdGenerator>,
+    config: EntityConfig,
+    factory: F,
+    runtime: R,
+    boundary: B,
+    services: ShardServices,
+    entities: BTreeMap<Id, EntitySlot<A::Msg>>,
+    lru_clock: u64,
+    lru_order: BTreeMap<u64, Id>,
+    evictions_total: u64,
+    closing: bool,
+    shutdown_waiters: Vec<Waker>,
+}
+
+impl<Id, A, F, R, B> RegionInner<Id, A, F, R, B>
+where
+    Id: Ord + Clone + 'static,
+    A: Actor,
+    F: Fn(&Id) -> A + 'static,
+    R: ActorRuntime,
+    B: PollBoundary + Clone,
+{
+    fn next_lru_tick(&mut self) -> u64 {
+        self.lru_clock = self.lru_clock.wrapping_add(1).max(1);
+        self.lru_clock
+    }
+
+    fn touch_active(&mut self, id: &Id) {
+        if let Some(EntitySlot::Active { last_access, .. }) = self.entities.get_mut(id) {
+            let old = *last_access;
+            self.lru_order.remove(&old);
+            self.lru_clock = self.lru_clock.wrapping_add(1).max(1);
+            let tick = self.lru_clock;
+            *last_access = tick;
+            self.lru_order.insert(tick, id.clone());
+        }
+    }
+
+    fn collect_lru_evictions(&mut self, protect: &Id) -> Vec<LocalRef<A::Msg>> {
+        let Some(cap) = self.config.effective_max_entities() else {
+            return Vec::new();
+        };
+        let mut victims = Vec::new();
+        while self.lru_order.len() > cap {
+            let victim_pair = self
+                .lru_order
+                .iter()
+                .find(|(_, candidate)| *candidate != protect)
+                .map(|(&tick, id)| (tick, id.clone()));
+            let Some((tick, victim_id)) = victim_pair else {
+                break;
+            };
+            self.lru_order.remove(&tick);
+            if let Some(slot @ EntitySlot::Active { .. }) = self.entities.get_mut(&victim_id) {
+                let prev = core::mem::replace(
+                    slot,
+                    EntitySlot::Passivating {
+                        pending: VecDeque::new(),
+                        waiters: Vec::new(),
+                    },
+                );
+                if let EntitySlot::Active { addr, .. } = prev {
+                    self.evictions_total = self.evictions_total.saturating_add(1);
+                    victims.push(addr);
+                }
+            }
+        }
+        victims
+    }
+
+    fn wake_shutdown_if_empty(&mut self) -> Vec<Waker> {
+        if self.closing && self.entities.is_empty() {
+            core::mem::take(&mut self.shutdown_waiters)
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+type SharedRegionInner<Id, A, F, R, B> = Rc<RefCell<RegionInner<Id, A, F, R, B>>>;
+
+enum ActiveLookup<M> {
+    Active { addr: LocalRef<M>, freshly_spawned: bool },
+    Passivating,
+    Closing,
+}
+
+/// Manages a shard's subset of stateful per-entity actors (e.g., one `WalletActor`
+/// per active `UserId`), providing lazy on-demand activation and race-free passivation.
+///
+/// Each entity runs as its own independent concurrent task on the shard so async I/O
+/// inside entity `A` never stalls entity `B` on the same core.
+pub struct LocalShardRegion<Id, A, F, R, B>
+where
+    A: Actor,
+{
+    inner: SharedRegionInner<Id, A, F, R, B>,
+}
+
+impl<Id, A, F, R, B> Clone for LocalShardRegion<Id, A, F, R, B>
+where
+    A: Actor,
+{
+    #[inline]
+    fn clone(&self) -> Self {
+        Self {
+            inner: Rc::clone(&self.inner),
+        }
+    }
+}
+
+impl<Id, A, F, R, B> fmt::Debug for LocalShardRegion<Id, A, F, R, B>
+where
+    A: Actor,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let inner = self.inner.borrow();
+        f.debug_struct("LocalShardRegion")
+            .field("shard", &inner.id_gen.shard())
+            .field("entities", &inner.entities.len())
+            .field("closing", &inner.closing)
+            .finish()
+    }
+}
+
+impl<Id, A, F, R, B> LocalShardRegion<Id, A, F, R, B>
+where
+    Id: Ord + Clone + 'static,
+    A: Actor,
+    F: Fn(&Id) -> A + 'static,
+    R: ActorRuntime,
+    B: PollBoundary + Clone,
+{
+    /// Creates a new single-shard entity region on `(node, shard)`.
+    pub fn new(
+        node: NodeId,
+        shard: ShardId,
+        config: EntityConfig,
+        factory: F,
+        runtime: R,
+        boundary: B,
+    ) -> Self {
+        Self::with_services(
+            node,
+            shard,
+            config,
+            factory,
+            runtime,
+            boundary,
+            ShardServices::new(),
+        )
+    }
+
+    /// Creates a new single-shard entity region on `(node, shard)` sharing `services`
+    /// with every lazily activated entity via `ctx.service::<T>()`.
+    pub fn with_services(
+        node: NodeId,
+        shard: ShardId,
+        config: EntityConfig,
+        factory: F,
+        runtime: R,
+        boundary: B,
+        services: ShardServices,
+    ) -> Self {
+        Self {
+            inner: Rc::new(RefCell::new(RegionInner {
+                id_gen: Rc::new(ActorIdGenerator::new(node, shard)),
+                config,
+                factory,
+                runtime,
+                boundary,
+                services,
+                entities: BTreeMap::new(),
+                lru_clock: 0,
+                lru_order: BTreeMap::new(),
+                evictions_total: 0,
+                closing: false,
+                shutdown_waiters: Vec::new(),
+            })),
+        }
+    }
+
+    /// Returns the number of currently tracked entities (active + passivating).
+    #[inline]
+    pub fn entity_count(&self) -> usize {
+        self.inner.borrow().entities.len()
+    }
+
+    /// Returns the number of currently active (non-passivating) entities.
+    #[inline]
+    pub fn active_entity_count(&self) -> usize {
+        self.inner.borrow().lru_order.len()
+    }
+
+    /// Returns the cumulative number of LRU passivations triggered by `max_entities`.
+    #[inline]
+    pub fn lru_evictions_total(&self) -> u64 {
+        self.inner.borrow().evictions_total
+    }
+
+    /// Returns `true` if the given `id` currently has an active or passivating slot.
+    #[inline]
+    pub fn contains_entity(&self, id: &Id) -> bool {
+        self.inner.borrow().entities.contains_key(id)
+    }
+
+    /// Initiates passivation for a specific entity if it is currently active.
+    ///
+    /// Any messages arriving while the entity finishes draining and running `on_stop`
+    /// are buffered and replayed onto a fresh incarnation once shutdown completes.
+    pub fn passivate_entity(&self, id: &Id) -> bool {
+        let addr_to_stop = {
+            let mut inner = self.inner.borrow_mut();
+            match inner.entities.get_mut(id) {
+                Some(slot @ EntitySlot::Active { .. }) => {
+                    let prev = core::mem::replace(
+                        slot,
+                        EntitySlot::Passivating {
+                            pending: VecDeque::new(),
+                            waiters: Vec::new(),
+                        },
+                    );
+                    match prev {
+                        EntitySlot::Active { addr, last_access } => {
+                            inner.lru_order.remove(&last_access);
+                            Some(addr)
+                        }
+                        EntitySlot::Passivating { .. } => None,
+                    }
+                }
+                _ => None,
+            }
+        };
+        if let Some(addr) = addr_to_stop {
+            let _ = addr.passivate();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Activates `id` if absent and returns its [`LocalRef`], or reports passivating/closing.
+    fn get_or_spawn_active(&self, id: &Id) -> ActiveLookup<A::Msg> {
+        let (lookup, victims) = {
+            let mut inner = self.inner.borrow_mut();
+            if inner.closing {
+                return ActiveLookup::Closing;
+            }
+            match inner.entities.get(id) {
+                Some(EntitySlot::Active { addr, .. }) => {
+                    let addr = addr.clone();
+                    inner.touch_active(id);
+                    return ActiveLookup::Active {
+                        addr,
+                        freshly_spawned: false,
+                    };
+                }
+                Some(EntitySlot::Passivating { .. }) => return ActiveLookup::Passivating,
+                None => {}
+            }
+
+            let (addr, victims) =
+                spawn_entity_locked(&self.inner, &mut inner, id.clone(), VecDeque::new());
+            (
+                ActiveLookup::Active {
+                    addr,
+                    freshly_spawned: true,
+                },
+                victims,
+            )
+        };
+        for victim in victims {
+            let _ = victim.passivate();
+        }
+        lookup
+    }
+
+    /// Non-blockingly delivers `msg` to entity `id`, activating it lazily if absent and
+    /// propagating any ambient W3C [`TraceContext`].
+    #[inline]
+    pub fn try_tell(&self, id: Id, msg: A::Msg) -> Result<(), ShardError<A::Msg>> {
+        self.try_tell_traced(id, msg, current_trace_context())
+    }
+
+    /// Non-blockingly delivers `msg` to entity `id` with an explicit W3C [`TraceContext`].
+    pub fn try_tell_traced(
+        &self,
+        id: Id,
+        mut msg: A::Msg,
+        trace: Option<TraceContext>,
+    ) -> Result<(), ShardError<A::Msg>> {
+        let mut respawn_attempted = false;
+        loop {
+            enum Route<M> {
+                SendActive(LocalRef<M>, bool, M, Vec<LocalRef<M>>),
+                Full(M),
+                Closed(M),
+            }
+
+            let route = {
+                let mut inner = self.inner.borrow_mut();
+                if inner.closing {
+                    Route::Closed(msg)
+                } else {
+                    let buf_cap = inner.config.effective_passivating_buffer();
+                    match inner.entities.get_mut(&id) {
+                        Some(EntitySlot::Active { addr, .. }) => {
+                            let addr = addr.clone();
+                            inner.touch_active(&id);
+                            Route::SendActive(addr, false, msg, Vec::new())
+                        }
+                        Some(EntitySlot::Passivating { pending, .. }) => {
+                            if pending.len() < buf_cap {
+                                pending.push_back((msg, trace));
+                                return Ok(());
+                            }
+                            Route::Full(msg)
+                        }
+                        None => {
+                            let (addr, victims) = spawn_entity_locked(
+                                &self.inner,
+                                &mut inner,
+                                id.clone(),
+                                VecDeque::new(),
+                            );
+                            Route::SendActive(addr, true, msg, victims)
+                        }
+                    }
+                }
+            };
+
+            match route {
+                Route::Full(m) => return Err(ShardError::Full(m)),
+                Route::Closed(m) => return Err(ShardError::Closed(m)),
+                Route::SendActive(addr, freshly_spawned, m, victims) => {
+                    for victim in victims {
+                        let _ = victim.passivate();
+                    }
+                    match addr.try_tell_traced(m, trace) {
+                        Ok(()) => return Ok(()),
+                        Err(TrySendError::Full(m)) => return Err(ShardError::Full(m)),
+                        Err(TrySendError::Closed(m)) => {
+                            if freshly_spawned || respawn_attempted {
+                                return Err(ShardError::Closed(m));
+                            }
+                            respawn_attempted = true;
+                            msg = m;
+                        }
+                        Err(TrySendError::Unavailable) => return Err(ShardError::Unavailable),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Asynchronously delivers `msg` to entity `id` with full backpressure,
+    /// lazy activation, race-free passivation buffering, and ambient W3C [`TraceContext`] propagation.
+    #[inline]
+    pub async fn tell(&self, id: Id, msg: A::Msg) -> Result<(), ShardError<A::Msg>> {
+        self.tell_traced(id, msg, current_trace_context()).await
+    }
+
+    /// Asynchronously delivers `msg` to entity `id` carrying an explicit W3C [`TraceContext`].
+    pub async fn tell_traced(
+        &self,
+        id: Id,
+        mut msg: A::Msg,
+        trace: Option<TraceContext>,
+    ) -> Result<(), ShardError<A::Msg>> {
+        let mut respawn_attempted = false;
+        loop {
+            match self.get_or_spawn_active(&id) {
+                ActiveLookup::Closing => return Err(ShardError::Closed(msg)),
+                ActiveLookup::Active {
+                    addr,
+                    freshly_spawned,
+                } => match addr.tell_traced(msg, trace).await {
+                    Ok(()) => return Ok(()),
+                    Err(SendError::Closed(m)) => {
+                        if freshly_spawned || respawn_attempted {
+                            return Err(ShardError::Closed(m));
+                        }
+                        respawn_attempted = true;
+                        msg = m;
+                    }
+                    Err(SendError::Unavailable) => return Err(ShardError::Unavailable),
+                },
+                ActiveLookup::Passivating => {
+                    let retry_now = {
+                        let mut inner = self.inner.borrow_mut();
+                        if inner.closing {
+                            return Err(ShardError::Closed(msg));
+                        }
+                        let buf_cap = inner.config.effective_passivating_buffer();
+                        match inner.entities.get_mut(&id) {
+                            Some(EntitySlot::Passivating { pending, .. })
+                                if pending.len() < buf_cap =>
+                            {
+                                pending.push_back((msg, trace));
+                                return Ok(());
+                            }
+                            Some(EntitySlot::Passivating { .. }) => false,
+                            _ => true,
+                        }
+                    };
+                    if retry_now {
+                        continue;
+                    }
+                    poll_fn(|cx| {
+                        let mut inner = self.inner.borrow_mut();
+                        if inner.closing {
+                            return Poll::Ready(());
+                        }
+                        let buf_cap = inner.config.effective_passivating_buffer();
+                        match inner.entities.get_mut(&id) {
+                            Some(EntitySlot::Passivating { pending, waiters })
+                                if pending.len() >= buf_cap =>
+                            {
+                                if !waiters.iter().any(|w| w.will_wake(cx.waker())) {
+                                    waiters.push(cx.waker().clone());
+                                }
+                                Poll::Pending
+                            }
+                            _ => Poll::Ready(()),
+                        }
+                    })
+                    .await;
+                }
+            }
+        }
+    }
+
+    /// Requests an out-of-band Erlang `sys:get_status` inspection snapshot from currently active
+    /// entity `id` without activating dormant entities.
+    pub fn request_entity_sys_status(&self, id: &Id, reply: ReplyTo<ActorSysStatus>) -> bool {
+        let addr_opt = {
+            let inner = self.inner.borrow();
+            match inner.entities.get(id) {
+                Some(EntitySlot::Active { addr, .. }) => Some(addr.clone()),
+                _ => None,
+            }
+        };
+        match addr_opt {
+            Some(addr) => addr.request_sys_status(reply),
+            None => false,
+        }
+    }
+
+    /// Sends a typed request to entity `id` and awaits the reply.
+    pub async fn ask<C: ReplyChannel>(
+        &self,
+        id: Id,
+        make_msg: impl FnOnce(C) -> A::Msg,
+    ) -> Result<C::Output, AskError> {
+        let (reply, rx) = C::channel();
+        self.tell(id, make_msg(reply)).await.map_err(|err| match err {
+            ShardError::Full(_) => AskError::Full,
+            ShardError::Closed(_) | ShardError::Unavailable | ShardError::InvalidShard { .. } => {
+                AskError::Closed
+            }
+        })?;
+        rx.await
+    }
+
+    /// Sends a typed request to entity `id` with a whole-operation deadline.
+    pub async fn ask_timeout<C: ReplyChannel>(
+        &self,
+        id: Id,
+        duration: Duration,
+        make_msg: impl FnOnce(C) -> A::Msg,
+    ) -> Result<C::Output, AskError> {
+        let runtime = self.inner.borrow().runtime.clone();
+        match timeout(&runtime, duration, self.ask(id, make_msg)).await {
+            Ok(res) => res,
+            Err(dur) => Err(AskError::TimedOut(dur)),
+        }
+    }
+
+    /// Gracefully shuts down every active entity on this shard and waits until all exit.
+    pub async fn shutdown(&self) {
+        let (addrs, passivating_waiters, dropped_pending) = {
+            let mut inner = self.inner.borrow_mut();
+            inner.closing = true;
+            let mut addrs = Vec::new();
+            let mut waiters = Vec::new();
+            let mut dropped_pending = Vec::new();
+            for slot in inner.entities.values_mut() {
+                match slot {
+                    EntitySlot::Active { addr, .. } => addrs.push(addr.clone()),
+                    EntitySlot::Passivating {
+                        pending,
+                        waiters: w,
+                    } => {
+                        dropped_pending.extend(pending.drain(..));
+                        waiters.append(w);
+                    }
+                }
+            }
+            inner.lru_order.clear();
+            (addrs, waiters, dropped_pending)
+        };
+        drop(dropped_pending);
+        for waker in passivating_waiters {
+            waker.wake();
+        }
+        for addr in addrs {
+            let _ = addr.drain_and_stop();
+        }
+        poll_fn(|cx| {
+            let mut inner = self.inner.borrow_mut();
+            if inner.entities.is_empty() {
+                Poll::Ready(())
+            } else {
+                if !inner
+                    .shutdown_waiters
+                    .iter()
+                    .any(|w| w.will_wake(cx.waker()))
+                {
+                    inner.shutdown_waiters.push(cx.waker().clone());
+                }
+                Poll::Pending
+            }
+        })
+        .await;
+    }
+}
+
+impl<Id, A, F, R, B> LocalShardRegion<Id, A, F, R, B>
+where
+    Id: Ord + Clone + fmt::Debug + 'static,
+    A: Actor,
+    F: Fn(&Id) -> A + 'static,
+    R: ActorRuntime,
+    B: PollBoundary + Clone,
+{
+    /// Captures a non-blocking `:observer` snapshot of this shard region's active/passivating
+    /// entities, ranking the top `top_entities` hottest entities by queue depth and traffic.
+    pub fn observer_snapshot(&self, top_entities: usize) -> RegionObserverSnapshot {
+        let inner = self.inner.borrow();
+        let shard = inner.id_gen.shard();
+        let region_name = String::from(core::any::type_name::<A>());
+        let max_entities = inner.config.effective_max_entities();
+        let mut active_entities = 0usize;
+        let mut passivating_entities = 0usize;
+        let mut entries = Vec::with_capacity(inner.entities.len());
+
+        for (id, slot) in &inner.entities {
+            match slot {
+                EntitySlot::Active { addr, .. } => {
+                    active_entities += 1;
+                    entries.push(EntityObserverEntry {
+                        shard,
+                        region_name: region_name.clone(),
+                        entity_key: format!("{id:?}"),
+                        actor_id: Some(addr.id()),
+                        state: EntityLifecycleState::Active,
+                        mailbox: addr.metrics(),
+                        passivating_buffered: 0,
+                    });
+                }
+                EntitySlot::Passivating { pending, .. } => {
+                    passivating_entities += 1;
+                    entries.push(EntityObserverEntry {
+                        shard,
+                        region_name: region_name.clone(),
+                        entity_key: format!("{id:?}"),
+                        actor_id: None,
+                        state: EntityLifecycleState::Passivating,
+                        mailbox: MailboxMetrics::default(),
+                        passivating_buffered: pending.len(),
+                    });
+                }
+            }
+        }
+
+        let limit = top_entities.min(MAX_OBSERVER_TOP_ENTRIES);
+        entries.sort_by(|a, b| {
+            b.hotness_key()
+                .cmp(&a.hotness_key())
+                .then_with(|| a.entity_key.cmp(&b.entity_key))
+        });
+        entries.truncate(limit);
+
+        RegionObserverSnapshot {
+            shard,
+            region_name,
+            active_entities,
+            passivating_entities,
+            max_entities,
+            top_entities: entries,
+        }
+    }
+}
+
+fn spawn_entity_locked<Id, A, F, R, B>(
+    region_rc: &SharedRegionInner<Id, A, F, R, B>,
+    inner: &mut RegionInner<Id, A, F, R, B>,
+    entity_id: Id,
+    mut prefill: VecDeque<(A::Msg, Option<TraceContext>)>,
+) -> (LocalRef<A::Msg>, Vec<LocalRef<A::Msg>>)
+where
+    Id: Ord + Clone + 'static,
+    A: Actor,
+    F: Fn(&Id) -> A + 'static,
+    R: ActorRuntime,
+    B: PollBoundary + Clone,
+{
+    let actor_id = inner.id_gen.next_id();
+    let (tx, rx) = local_mailbox::<A::Msg>(actor_id, inner.config.mailbox);
+    let addr = LocalRef::new(tx.clone());
+
+    while let Some((msg, trace)) = prefill.pop_front() {
+        let _ = addr.try_tell_traced(msg, trace);
+    }
+
+    let tick = inner.next_lru_tick();
+    inner.lru_order.insert(tick, entity_id.clone());
+    inner.entities.insert(
+        entity_id.clone(),
+        EntitySlot::Active {
+            addr: addr.clone(),
+            last_access: tick,
+        },
+    );
+    let victims = inner.collect_lru_evictions(&entity_id);
+
+    let actor_config = ActorConfig {
+        mailbox: inner.config.mailbox,
+        supervision: inner.config.supervision,
+        panic_policy: crate::error::PanicPolicy::Isolate,
+        idle_timeout: inner.config.idle_passivation,
+    };
+
+    let runtime = inner.runtime.clone();
+    let boundary = inner.boundary.clone();
+
+    let signal_tx: crate::actor::SignalSender = Rc::new(move |sig| {
+        let _ = tx.send_system(sig);
+    });
+
+    let region_for_factory = Rc::clone(region_rc);
+    let id_for_factory = entity_id.clone();
+    let factory = move || {
+        let inner_ref = region_for_factory.borrow();
+        (inner_ref.factory)(&id_for_factory)
+    };
+
+    let region_for_passivate = Rc::clone(region_rc);
+    let id_for_passivate = entity_id.clone();
+    let on_passivate: Rc<dyn Fn()> = Rc::new(move || {
+        let region = LocalShardRegion {
+            inner: Rc::clone(&region_for_passivate),
+        };
+        let _ = region.passivate_entity(&id_for_passivate);
+    });
+
+    let region_for_exit = Rc::clone(region_rc);
+    let id_for_exit = entity_id;
+    let on_exit = Box::new(move |_reason: ExitReason| {
+        let (waiters, shutdown_waiters, dropped_pending, lru_victims) = {
+            let mut inner = region_for_exit.borrow_mut();
+            let prev = inner.entities.remove(&id_for_exit);
+            match prev {
+                Some(EntitySlot::Passivating { pending, waiters })
+                    if !inner.closing && !pending.is_empty() =>
+                {
+                    let (_, victims) = spawn_entity_locked(
+                        &region_for_exit,
+                        &mut inner,
+                        id_for_exit.clone(),
+                        pending,
+                    );
+                    (waiters, Vec::new(), VecDeque::new(), victims)
+                }
+                Some(EntitySlot::Passivating { pending, waiters }) => {
+                    let sw = inner.wake_shutdown_if_empty();
+                    (waiters, sw, pending, Vec::new())
+                }
+                Some(EntitySlot::Active { last_access, .. }) => {
+                    inner.lru_order.remove(&last_access);
+                    let sw = inner.wake_shutdown_if_empty();
+                    (Vec::new(), sw, VecDeque::new(), Vec::new())
+                }
+                None => {
+                    let sw = inner.wake_shutdown_if_empty();
+                    (Vec::new(), sw, VecDeque::new(), Vec::new())
+                }
+            }
+        };
+
+        drop(dropped_pending);
+        for victim in lru_victims {
+            let _ = victim.passivate();
+        }
+        for waker in waiters {
+            waker.wake();
+        }
+        for waker in shutdown_waiters {
+            waker.wake();
+        }
+    });
+
+    let hooks = RunnerHooks {
+        on_passivate: Some(on_passivate),
+        on_exit: Some(on_exit),
+        id_gen: Some(Rc::clone(&inner.id_gen)),
+        services: Some(inner.services.clone()),
+    };
+
+    let self_local = Some(addr.clone());
+    let rt_spawn = runtime.clone();
+    rt_spawn.spawn_local(async move {
+        let _ = run_actor(
+            actor_id,
+            factory,
+            rx,
+            signal_tx,
+            self_local,
+            actor_config,
+            runtime,
+            boundary,
+            hooks,
+        )
+        .await;
+    });
+
+    (addr, victims)
+}

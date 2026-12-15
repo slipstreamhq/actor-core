@@ -1,0 +1,246 @@
+//! Runtime-agnostic `#![no_std]` + `alloc` typed actor engine.
+//!
+//! Provides strongly-typed actors, dual-lane lazy-allocating mailboxes,
+//! request/reply tokens (`LocalReplyTo<R>` and `ReplyTo<R>`), mailbox-preserving
+//! supervision, and single-shard per-entity regions with race-free passivation.
+
+#![no_std]
+#![forbid(unsafe_code)]
+#![warn(missing_docs, missing_debug_implementations)]
+#![cfg_attr(doc, deny(rustdoc::broken_intra_doc_links))]
+
+extern crate alloc;
+#[cfg(any(feature = "std", test))]
+extern crate std;
+
+pub mod actor;
+pub mod crdt;
+pub mod error;
+pub mod fsm;
+pub mod heir;
+pub mod id;
+#[cfg(kani)]
+mod kani_proofs;
+pub mod lambda;
+pub mod mailbox;
+pub mod observer;
+#[cfg(feature = "std")]
+pub mod panic;
+pub mod persistence;
+pub mod projection;
+pub mod pubsub;
+pub mod receptionist;
+pub mod refs;
+pub mod reliable;
+pub mod reminders;
+pub mod remote;
+pub mod reply;
+pub mod runner;
+pub mod runtime;
+#[cfg(any(feature = "postcard", feature = "serde-json"))]
+pub mod serde_codecs;
+pub mod sharding;
+#[cfg(any(feature = "sim", test))]
+pub mod sim;
+pub mod state_store;
+#[cfg(feature = "stream")]
+pub mod stream;
+#[cfg(feature = "stream")]
+pub mod stream_dsl;
+#[cfg(feature = "stream")]
+pub mod stream_graph;
+#[cfg(feature = "stream")]
+pub mod stream_ops;
+#[cfg(all(feature = "std", feature = "stream"))]
+pub mod stream_shared;
+pub mod supervision;
+pub mod supervisor;
+#[cfg(feature = "std")]
+mod sync_loom;
+pub mod testkit;
+pub mod timer;
+pub mod trace;
+pub mod wal_format;
+#[cfg(feature = "stream")]
+pub mod window;
+
+pub use crate::{
+    actor::{Actor, ActorContext, LinkHandle, ShardServices, Signal, SignalSender},
+    crdt::{
+        Crdt, CrdtData, CrdtDot, CrdtKind, GCounter, LWWMap, LWWRegister, MAX_CRDT_ENTRIES,
+        MAX_CRDT_KEY_BYTES, MAX_CRDT_VALUE_BYTES, ORSet, PNCounter, decode_crdt_data,
+        encode_crdt_data,
+    },
+    error::{
+        AskError, DeadLetterEvent, DeadLetterReason, ExitReason, PanicPolicy, SendError,
+        ShardError, TrySendError,
+    },
+    fsm::{FsmAdapter, FsmConfig, FsmContext, FsmEffect, FsmEnterEffect, StateMachineActor},
+    heir::{HeirError, HeirGuard, HeirSlot, LocalPersistentTerm},
+    id::{ActorId, ActorIdGenerator, Incarnation, LocalId, NodeId, ShardId, WatcherId},
+    lambda::{AsyncFnActor, FnActor, FnContext},
+    mailbox::{
+        DeadLetterHook, DownEvent, LocalKillFuture, LocalMailboxRx, LocalMailboxTx,
+        LocalRecvTracedFuture, MailboxConfig, MailboxItem, MailboxMetrics, MailboxReceiver,
+        MessagePriority, OverflowPolicy, SelfMsgSender, SendDeadLetterHook, SendSignalSender,
+        StashBuffer, SystemSignal, local_mailbox, local_mailbox_with_dead_letters,
+        local_priority_mailbox,
+    },
+    observer::{
+        ActorMailboxEntry, ActorSysStatus, ClusterObserverSnapshot, EntityLifecycleState,
+        EntityObserverEntry, MAX_OBSERVER_TOP_ENTRIES, MAX_PENDING_SYS_QUERIES,
+        RaftObserverSnapshot, RegionObserverSnapshot, ShardObserverSnapshot,
+        SystemObserverSnapshot,
+    },
+    persistence::{
+        Codec, CodecError, DelayedJournal, EventEnvelope, EventJournal, InMemoryJournal,
+        JournalError, MAX_PERSISTENCE_ID_BYTES, NoopSnapshotStore, PersistActorError,
+        PersistContext, PersistEffect, PersistenceConfig, PersistenceId, PersistenceIdError,
+        PersistentActor, PersistentActorAdapter, RawBytesCodec, SnapshotRecord, SnapshotStore,
+    },
+    projection::{
+        InMemoryOffsetStore, ProjectionConfig, ProjectionError, ProjectionHandler,
+        ProjectionOffset, ProjectionOffsetStore, ProjectionRunner, TaggedEventEnvelope,
+        TaggedEventStream,
+    },
+    pubsub::{LocalEventBus, PubSubError, Topic},
+    receptionist::{
+        ConsistentHashRing, DEFAULT_VIRTUAL_NODES, Listing, LocalGroupRouter, LocalReceptionist,
+        MAX_VIRTUAL_NODES, ReceptionistError, RouterError, RoutingStrategy, ServiceKey,
+        SubscriptionId,
+    },
+    refs::{LocalRecipient, LocalRef},
+    reliable::{
+        ConsumerConfirmEvent, ConsumerDecision, DEFAULT_MAX_TRACKED_PRODUCERS, DeliveryAck,
+        DeliveryAckCodec, DeliveryEnvelope, ProducerEvent, ReliableConsumerState,
+        ReliableDeliveryError, ReliableProducerConfig, ReliableProducerState,
+    },
+    reminders::{
+        InMemoryReminderStore, MAX_REMINDER_KEY_BYTES, MAX_REMINDER_NAME_BYTES,
+        MAX_REMINDER_PAYLOAD_BYTES, MAX_REMINDERS_PER_STORE, REMINDER_FILE_MAGIC,
+        REMINDER_FILE_VERSION, REMINDER_HEADER_LEN, ReminderRecord, ReminderScheduler,
+        ReminderStore, ReminderTick, advance_periodic_due, decode_reminders_snapshot,
+        encode_reminders_snapshot,
+    },
+    remote::{
+        AskRemoteCodec, ClusterEvent, CorrelationId, CreditError, CreditProtocolViolation,
+        CreditWindow, DEFAULT_MAX_QUARANTINE_ENTRIES, DEFAULT_REMOTE_MAX_FRAME_BYTES,
+        DeliveryOutcome, DowningPolicy, EnvelopeRemoteCodec, GossipRingTopology, HelloStatus,
+        I64Codec, InboundCreditTracker,
+        MAX_CRDT_SYNC_KEY_BYTES, MAX_GOSSIP_DIGEST_MEMBERS, MAX_RAFT_ENTRIES_PER_FRAME, MAX_RAFT_LOG_ENTRIES,
+        MAX_RAFT_SNAPSHOT_NODES, MAX_RAFT_SNAPSHOT_TABLETS, MAX_RAFT_SNAPSHOT_VOTERS,
+        MAX_SERVICE_KEY_BYTES, MAX_SERVICE_SYNC_ENTRIES, MAX_TABLET_STATE_ENTITIES,
+        MAX_TABLET_STATE_EVENTS_PER_ENTITY, MAX_TABLET_STATE_SNAPSHOTS, MAX_TOPIC_NAME_BYTES,
+        MemberRecord,
+        MemberStatus, NodeEpoch, NodeSlotInfo, PendingReply, PhiAccrualConfig, PhiAccrualDetector,
+        PlainRemoteCodec, QuarantineTable, RAFT_STATE_MAGIC, RAFT_STATE_VERSION, REMOTE_CRC_LEN,
+        REMOTE_FRAME_HEADER_LEN, REMOTE_PROTOCOL_MAGIC, REMOTE_PROTOCOL_VERSION, RaftAction,
+        RaftConfig, RaftLogEntry, RaftPersistentState, RaftRole, RaftSnapshotData,
+        RaftTopologyNode, RawReplySender,
+        RegionId, RemoteAsk, RemoteCodec, RemoteDecodeContext, RemoteEncodeContext,
+        RemoteErrorCode, RemoteMessage,
+        ReplyCorrelationTable, RouteEpoch, RouteRejection, StringCodec, SwimAction, SwimConfig,
+        SwimMembership, TABLET_STATE_BATCH_MAGIC, TABLET_STATE_BATCH_VERSION, TabletId,
+        TabletMigration, TabletOwner, TabletSnapshotTransfer, TabletStateBatch, TabletTable,
+        TabletWalEntityTransfer, TabletWalEventTransfer, TellMode,
+        TopologyCommand, TopologyEffect, TopologyProvider, TopologyStateMachine, U32Codec,
+        U64Codec, UnitCodec, WIRE_FLAG_CONTROL_PRIORITY, WIRE_FLAG_CRC32C,
+        WIRE_FLAG_TRACE_CONTEXT, WireError, WireFrame, WireHeader, decode_frame, decode_frame_body,
+        decode_frame_body_with_trace, decode_frame_header, decode_frame_with_trace,
+        decode_raft_state, decode_reply, decode_tablet_state_batch, encode_frame,
+        encode_frame_with_trace, encode_raft_state, encode_reply, encode_tablet_state_batch,
+        pack_tablet_state_batches, snapshot_transfer_encoded_len, wal_entity_header_encoded_len,
+        wal_event_transfer_encoded_len,
+    },
+    reply::{LocalOneshotFuture, LocalReplyTo, ReplyChannel, ReplySink, ReplyTo},
+    runner::{NoCatchBoundary, PollBoundary, RunnerHooks, run_actor},
+    runtime::{ActorRuntime, Instant, timeout},
+    sharding::{EntityConfig, HashPartitioner, LocalShardRegion, Partitioner},
+    state_store::{
+        ConflictAction, DurableStateActor, DurableStateAdapter, DurableStateConfig,
+        DurableStateError, FlushMode, InMemoryStateStore, StateContext, StateEffect, StateStore,
+        StateStoreError, StoredState,
+    },
+    supervision::{ActorConfig, RestartPolicy, SupervisionStrategy},
+    supervisor::{
+        ChildRestart, ChildSnapshot, DynamicChildError, DynamicChildSpec, SupervisorActor,
+        SupervisorBuilder, SupervisorConfig, SupervisorError, SupervisorHandle, SupervisorMsg,
+        TreeStrategy,
+    },
+    testkit::{LocalTestProbe, ProbeError},
+    timer::TimerHandle,
+    trace::{
+        SpanId, TRACE_CONTEXT_WIRE_LEN, TRACEPARENT_V0_LEN, TraceContext, TraceError, TraceFlags,
+        TraceId, current_trace_context,
+    },
+    wal_format::{
+        DEFAULT_MAX_FRAME_BYTES, DecodedSnapshot, DecodedWalFrame, MAX_WAL_EVENT_TAGS,
+        MAX_WAL_TAG_BYTES, OFFSET_FILE_LEN, OFFSET_MAGIC, OFFSET_VERSION, RecoveryMode,
+        WalFormatError, WalRecordKind, WalScanResult, WalTagIter, crc32c, crc32c_update,
+        decode_offset_file, encode_offset_file, encode_tagged_event_frame, offset_filename_stem,
+    },
+};
+
+#[cfg(feature = "stream")]
+pub use crate::{
+    stream::{
+        AckStatus, AsyncFnBatchSink, AsyncFnProducer, BatchAcknowledger, BatchConfig,
+        BatchErrorPolicy, BatchSinkActor, DEFAULT_BATCH_MAX_SIZE, DEFAULT_STAGE_MAX_BUFFER,
+        DEFAULT_STAGE_MAX_DEMAND, EnvelopeBatch, LocalPipelineHandle, NoopAcknowledger,
+        OffsetStoreAcknowledger, ProcessOutput, ProcessorActor, ProduceOutput, ProducerActor,
+        ProducerMsg, ProducerUpstream, StageBatchSink, StageChannel, StageConfig, StageMetrics,
+        StageMsg, StageProcessor, StageProducer, StageUpstream, StreamEnvelope,
+        TaggedStreamProducer, UpstreamControl, spawn_local_pipeline_2, spawn_local_pipeline_3,
+    },
+    stream_dsl::{
+        BatchByFlow, ChainFlow, DedupFlow, EventTimeFlow, FilterFlow, FilterMapFlow, FlatMapFlow,
+        FlowBatch, FlowBuilder, FlowProcessor, IdentityFlow, IterProducer, MAX_SLIDING_WINDOW_LEN,
+        MapEnvelopeFlow, MapFlow, ScanFlow, SkipFlow, SlidingFlow, StreamSource, SyncFlow,
+        TakeFlow, TakeWhileFlow,
+    },
+    stream_graph::{
+        AsyncOrder, AsyncStageMapper, BalanceActor, BroadcastActor, FanOutInputChannel, FanOutMsg,
+        FnAsyncMapper, IndexedUpstream, LocalKillSwitch, MapAsyncActor, MapAsyncInputChannel,
+        MapAsyncMsg, MapAsyncUpstream, MergeActor, MergeBranchChannel, MergeMsg, MergeUpstream,
+        PartitionActor, ThrottleActor, ThrottleConfig,
+    },
+    stream_ops::{
+        ConcatActor, ConflateActor, ExtrapolateActor, LocalQueueOfferFuture, LocalQueueProducer,
+        LocalSourceQueue, QueueOfferError, QueueOverflowPolicy, RestartProducer,
+        RestartSourceConfig, ZipActor, ZipLeftChannel, ZipMsg, ZipRightChannel, ZipUpstream,
+        local_source_queue,
+    },
+    window::{
+        DEFAULT_MAX_ACTIVE_WINDOWS, DropChannel, EventTimeWindowActor,
+        MAX_SLIDING_WINDOWS_PER_ITEM, WatermarkStrategy, WindowAggregator, WindowAssigner,
+        WindowBounds, WindowConfig, WindowedOutput,
+    },
+};
+
+#[cfg(feature = "std")]
+pub use crate::{
+    heir::{SharedHeirGuard, SharedHeirSlot},
+    mailbox::{
+        SharedKillFuture, SharedMailboxRx, SharedMailboxTx, SharedRecvFuture,
+        SharedRecvSystemFuture, SharedRecvTracedFuture, SharedSendFuture, SharedWatchCallback,
+        shared_mailbox, shared_mailbox_with_dead_letters, shared_priority_mailbox,
+    },
+    panic::StdPanicBoundary,
+    reply::ReplyFuture,
+    trace::{TraceScopeGuard, enter_trace_context, with_trace_context},
+};
+
+#[cfg(all(feature = "std", feature = "stream"))]
+pub use crate::stream_shared::{
+    SharedCancelHandle, SharedKillSwitch, SharedQueueOfferFuture, SharedQueueProducer,
+    SharedSourceQueue, shared_source_queue,
+};
+
+#[cfg(any(feature = "postcard", feature = "serde-json"))]
+pub use crate::serde_codecs::DEFAULT_MAX_CODEC_BYTES;
+
+#[cfg(feature = "postcard")]
+pub use crate::serde_codecs::{PostcardCodec, decode_reply_postcard, encode_reply_postcard};
+
+#[cfg(feature = "serde-json")]
+pub use crate::serde_codecs::{JsonCodec, decode_reply_json, encode_reply_json};

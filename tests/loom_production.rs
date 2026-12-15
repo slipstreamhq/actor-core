@@ -1,0 +1,281 @@
+//! Zero-drift exhaustive Loom DPOR verification directly on production concurrency
+//! primitives in `actor-core`.
+//!
+//! Run with:
+//! ```bash
+//! RUSTFLAGS="--cfg loom" cargo test --all-features --test loom_production --release
+//! ```
+
+#![cfg(loom)]
+#![forbid(unsafe_code)]
+
+use std::sync::Arc;
+
+use actor_core::{
+    ActorId, AskError, ExitReason, HeirError, Incarnation, LocalId, MailboxConfig, MailboxItem,
+    MailboxReceiver, MessagePriority, NodeId, OverflowPolicy, ReplyTo, SendError, ShardId,
+    SharedHeirSlot, SystemSignal, shared_mailbox, shared_priority_mailbox,
+};
+use loom::sync::atomic::{AtomicUsize, Ordering};
+
+#[cfg(feature = "stream")]
+use actor_core::{
+    ProduceOutput, QueueOverflowPolicy, SharedKillSwitch, StageProducer, StreamEnvelope,
+    shared_source_queue,
+};
+
+fn actor_id(local: u64) -> ActorId {
+    ActorId::new(NodeId::LOCAL, ShardId::LOCAL, LocalId(local))
+}
+
+#[test]
+fn loom_prod_reply_to_send_close_and_future_drop_race() {
+    loom::model(|| {
+        let (tx, rx) = ReplyTo::<u64>::channel();
+        let t1 = loom::thread::spawn(move || tx.send(42));
+        let got = loom::future::block_on(rx);
+        let send_res = t1.join().unwrap();
+        assert_eq!(send_res, Ok(()));
+        assert_eq!(got, Ok(42));
+    });
+
+    loom::model(|| {
+        let (tx, rx) = ReplyTo::<u64>::channel();
+        let t1 = loom::thread::spawn(move || tx.send(7));
+        drop(rx);
+        let send_res = t1.join().unwrap();
+        assert!(matches!(send_res, Ok(()) | Err(7)));
+    });
+
+    loom::model(|| {
+        let (tx, rx) = ReplyTo::<u64>::channel();
+        let t1 = loom::thread::spawn(move || drop(tx));
+        let got = loom::future::block_on(rx);
+        t1.join().unwrap();
+        assert_eq!(got, Err(AskError::Closed));
+    });
+}
+
+#[test]
+fn loom_prod_shared_mailbox_bounded_backpressure_and_close() {
+    loom::model(|| {
+        let (tx, rx) = shared_mailbox::<u32>(actor_id(1), MailboxConfig::bounded(1));
+        let t_send = loom::thread::spawn(move || {
+            loom::future::block_on(async move {
+                tx.send(10).await.unwrap();
+                tx.send(20).await.unwrap();
+            });
+        });
+
+        let got = loom::future::block_on(async move {
+            let a = rx.recv().await;
+            let b = rx.recv().await;
+            (a, b)
+        });
+        t_send.join().unwrap();
+
+        assert!(matches!(got.0, Some(MailboxItem::User(10))));
+        assert!(matches!(got.1, Some(MailboxItem::User(20))));
+    });
+
+    loom::model(|| {
+        let (tx, rx) = shared_mailbox::<u32>(actor_id(2), MailboxConfig::bounded(1));
+        tx.try_send(1).unwrap();
+
+        let tx_blocked = tx.clone();
+        let t_send = loom::thread::spawn(move || loom::future::block_on(tx_blocked.send(2)));
+        let t_close = loom::thread::spawn(move || {
+            rx.close(Incarnation(0), ExitReason::Normal);
+        });
+
+        let res = t_send.join().unwrap();
+        t_close.join().unwrap();
+        assert_eq!(res, Err(SendError::Closed(2)));
+    });
+}
+
+#[test]
+fn loom_prod_shared_mailbox_priority_drop_oldest_and_system_preemption() {
+    loom::model(|| {
+        let cfg = MailboxConfig::bounded(2).with_overflow(OverflowPolicy::DropOldest);
+        let (tx, rx) = shared_priority_mailbox::<u32>(actor_id(3), cfg, None, |&v| {
+            if v >= 100 {
+                MessagePriority::High
+            } else {
+                MessagePriority::Low
+            }
+        });
+
+        let tx1 = tx.clone();
+        let t1 = loom::thread::spawn(move || {
+            let _ = tx1.try_send(1);
+            let _ = tx1.try_send(100);
+        });
+        let tx2 = tx.clone();
+        let t2 = loom::thread::spawn(move || {
+            let _ = tx2.send_system(SystemSignal::Stop);
+        });
+
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        let first = rx.try_recv();
+        assert!(
+            matches!(first, Some(MailboxItem::System(SystemSignal::Stop))),
+            "system signal must strictly preempt queued priority user messages, got {first:?}"
+        );
+        let second = rx.try_recv();
+        assert!(
+            matches!(second, Some(MailboxItem::User(100))),
+            "high-priority message must strictly preempt low-priority message, got {second:?}"
+        );
+    });
+}
+
+#[test]
+fn loom_prod_shared_mailbox_kill_and_watch_concurrent_close() {
+    loom::model(|| {
+        let (tx, rx) = shared_mailbox::<u32>(actor_id(4), MailboxConfig::bounded(2));
+        let fired = Arc::new(AtomicUsize::new(0));
+
+        let fired_cb = Arc::clone(&fired);
+        let wid = tx.watch(Box::new(move |_| {
+            fired_cb.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        let tx_unwatch = tx.clone();
+        let t_unwatch = loom::thread::spawn(move || tx_unwatch.unwatch(wid));
+
+        let tx_kill = tx.clone();
+        let t_kill = loom::thread::spawn(move || {
+            let _ = tx_kill.send_system(SystemSignal::Kill);
+        });
+
+        let t_close = loom::thread::spawn(move || {
+            rx.close(Incarnation(0), ExitReason::Killed);
+        });
+
+        let _ = t_unwatch.join().unwrap();
+        t_kill.join().unwrap();
+        t_close.join().unwrap();
+
+        assert!(
+            fired.load(Ordering::SeqCst) <= 1,
+            "death-watch callback must fire at most once"
+        );
+    });
+}
+
+#[test]
+fn loom_prod_shared_heir_slot_exclusive_claim_and_handover() {
+    loom::model(|| {
+        let slot = SharedHeirSlot::<u64>::new();
+        let active_guards = Arc::new(AtomicUsize::new(0));
+
+        let s1 = slot.clone();
+        let a1 = Arc::clone(&active_guards);
+        let t1 = loom::thread::spawn(move || {
+            if let Ok(mut g) = s1.try_claim_or_init(|| 10) {
+                let prev = a1.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(prev, 0, "SharedHeirSlot must enforce exclusive ownership");
+                *g += 1;
+                a1.fetch_sub(1, Ordering::SeqCst);
+                true
+            } else {
+                false
+            }
+        });
+
+        let s2 = slot.clone();
+        let a2 = Arc::clone(&active_guards);
+        let t2 = loom::thread::spawn(move || match s2.try_claim_or_init(|| 10) {
+            Ok(mut g) => {
+                let prev = a2.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(prev, 0, "SharedHeirSlot must enforce exclusive ownership");
+                *g += 5;
+                a2.fetch_sub(1, Ordering::SeqCst);
+                true
+            }
+            Err(HeirError::AlreadyClaimed) => false,
+        });
+
+        let ok1 = t1.join().unwrap();
+        let ok2 = t2.join().unwrap();
+        assert!(ok1 || ok2);
+        assert_eq!(active_guards.load(Ordering::SeqCst), 0);
+
+        let final_guard = slot.try_claim().unwrap().expect("value handed back on drop");
+        let expected = 10 + if ok1 { 1 } else { 0 } + if ok2 { 5 } else { 0 };
+        assert_eq!(*final_guard, expected);
+    });
+}
+
+#[cfg(feature = "stream")]
+#[test]
+fn loom_prod_shared_source_queue_and_kill_switch() {
+    loom::model(|| {
+        let (queue, mut producer) =
+            shared_source_queue::<u64, ()>(1, QueueOverflowPolicy::Backpressure);
+
+        let q_prod = queue.clone();
+        let t_offer = loom::thread::spawn(move || {
+            loom::future::block_on(async move {
+                q_prod.offer(StreamEnvelope::new(1)).await.unwrap();
+                q_prod.offer(StreamEnvelope::new(2)).await.unwrap();
+                q_prod.complete();
+            });
+        });
+
+        let collected = loom::future::block_on(async move {
+            let mut out = Vec::new();
+            loop {
+                match producer.produce(2).await.unwrap() {
+                    ProduceOutput::Items(items) => {
+                        for env in items {
+                            out.push(env.payload);
+                        }
+                    }
+                    ProduceOutput::Complete => break,
+                    ProduceOutput::Pending => loom::thread::yield_now(),
+                    ProduceOutput::ItemsWithWatermark { items, .. } => {
+                        for env in items {
+                            out.push(env.payload);
+                        }
+                    }
+                    ProduceOutput::Watermark(_) => {}
+                }
+            }
+            out
+        });
+
+        t_offer.join().unwrap();
+        assert_eq!(collected, vec![1, 2]);
+    });
+
+    loom::model(|| {
+        let ks = SharedKillSwitch::new();
+        let fires = Arc::new(AtomicUsize::new(0));
+
+        let ks1 = ks.clone();
+        let f1 = Arc::clone(&fires);
+        let t_attach = loom::thread::spawn(move || {
+            ks1.attach_fn(move || {
+                f1.fetch_add(1, Ordering::SeqCst);
+            });
+        });
+
+        let ks2 = ks.clone();
+        let t_shut = loom::thread::spawn(move || {
+            ks2.shutdown();
+        });
+
+        t_attach.join().unwrap();
+        t_shut.join().unwrap();
+
+        assert_eq!(
+            fires.load(Ordering::SeqCst),
+            1,
+            "SharedKillSwitch callback must fire exactly once under every attach/shutdown race"
+        );
+    });
+}
