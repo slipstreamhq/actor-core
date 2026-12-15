@@ -1,0 +1,19 @@
+[package]
+authors      = ["Henrik Ma Johansson <dahankzter@gmail.com>"]
+categories   = ["asynchronous", "concurrency", "no-std"]
+description  = "Procedural macros (#[actor_protocol]) generating typed message enums, Actor dispatch, client traits, and RemoteCodec implementations for actor-core, actors-tokio, and glommio-actors."
+edition      = "2024"
+keywords     = ["actors", "async", "macros", "otp", "proc-macro"]
+license      = "Apache-2.0 OR MIT"
+name         = "actor-core-macros"
+repository   = "https://github.com/slipstreamhq/actor-core"
+rust-version = "1.92"
+version      = "0.2.0"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2 = "1"
+quote       = "1"
+syn         = { version = "2", features = ["full"] }

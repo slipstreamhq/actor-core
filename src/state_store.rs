@@ -616,6 +616,28 @@ impl<'a, D: DurableStateActor> StateContext<'a, D> {
         )
     }
 
+    /// Keyed latest-wins variant of [`Self::pipe_to_self_opt`].
+    pub fn pipe_to_self_keyed_opt<F, T, Map>(
+        &mut self,
+        key: impl Into<String>,
+        future: F,
+        map: Map,
+    ) -> TimerHandle
+    where
+        F: Future<Output = T> + 'static,
+        Map: FnOnce(T) -> Option<D::Msg> + 'static,
+    {
+        pipe_to_self_opt_on(
+            self.runtime,
+            self.self_msg_tx,
+            &self.timers,
+            Some(key.into()),
+            self.trace_context,
+            future,
+            map,
+        )
+    }
+
     /// Schedules a one-shot delayed message to this actor.
     pub fn schedule_once(&mut self, delay: Duration, msg: D::Msg) -> TimerHandle {
         schedule_once_on(self.runtime, self.self_msg_tx, &self.timers, None, delay, msg)

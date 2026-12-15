@@ -2,7 +2,7 @@
 
 Pure-Rust, runtime-agnostic `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]` typed actor engine designed for thread-per-core and single-threaded async runtimes.
 
-`actor-core` powers [glommio-actors](https://github.com/glommio/glommio-actors) and is decoupled from any specific async runtime through the minimal `ActorRuntime` trait (plus a built-in virtual-clock `SimRuntime` for deterministic simulation testing).
+`actor-core` powers [glommio-actors](https://github.com/glommio/glommio-actors) and [actors-tokio](https://github.com/slipstreamhq/actors-tokio) and is decoupled from any specific async runtime through the minimal `ActorRuntime` trait (plus a built-in virtual-clock `SimRuntime` for deterministic simulation testing).
 
 ## What It Includes
 
@@ -20,8 +20,10 @@ Pure-Rust, runtime-agnostic `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]` ty
 - `std`: enables `SharedMailbox`, `SharedHeirSlot`, `StdPanicBoundary`, cross-thread `ReplyTo::channel()`, `std::error::Error` impls, thread-local `TraceContext` scoping, and (with `stream`) `SharedSourceQueue` / `SharedKillSwitch`.
 - `sim`: enables `SimRuntime` virtual-clock deterministic executor.
 - `stream`: enables pull-backpressured streaming stages, fused DSL, and event-time windowing.
+- `macros`: enables `#[actor_protocol]` (via `actor-core-macros`) to generate typed message enums, `Actor` dispatch, client/region extension traits (`ActorTarget`/`RegionTarget`), and optional `RemoteCodec` implementations.
 - `postcard`: enables `#![no_std]` `PostcardCodec`.
 - `serde-json`: enables `JsonCodec` (implies `std`).
+- `tracing`: enables structured `tracing` diagnostics for dead letters and lifecycle events.
 
 ## Verification
 

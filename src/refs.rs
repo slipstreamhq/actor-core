@@ -4,7 +4,7 @@ use alloc::{boxed::Box, rc::Rc};
 use core::{fmt, future::Future, pin::Pin, time::Duration};
 
 use crate::{
-    error::{AskError, SendError, TrySendError},
+    error::{AskError, SendError, ShardError, TrySendError},
     id::{ActorId, WatcherId},
     mailbox::{
         LocalMailboxTx, LocalSendFuture, MailboxMetrics, SystemSignal, local::LocalWatchCallback,
@@ -369,6 +369,20 @@ impl<M> LocalRecipient<M> {
         rx.await
     }
 
+    /// Non-blockingly enqueues a request through the adapter and awaits its reply if space
+    /// was available.
+    pub async fn try_ask<C: ReplyChannel>(
+        &self,
+        make_msg: impl FnOnce(C) -> M,
+    ) -> Result<C::Output, AskError> {
+        let (reply, rx) = C::channel();
+        match self.try_tell(make_msg(reply)) {
+            Ok(()) => rx.await,
+            Err(TrySendError::Full(())) => Err(AskError::Full),
+            Err(TrySendError::Closed(()) | TrySendError::Unavailable) => Err(AskError::Closed),
+        }
+    }
+
     /// Sends a request through the adapter with a whole-operation deadline.
     pub async fn ask_timeout<R: ActorRuntime, C: ReplyChannel>(
         &self,
@@ -393,6 +407,142 @@ impl<M> LocalRecipient<M> {
     #[inline]
     pub fn unwatch(&self, id: WatcherId) -> bool {
         self.inner.unwatch(id)
+    }
+}
+
+/// Transport-agnostic send/ask interface implemented by actor references and
+/// protocol-adapting recipients (`LocalRef<M>`, `LocalRecipient<M>`, and runtime
+/// `ActorRef<M>` / `Recipient<M>`).
+///
+/// Generated typed protocol client traits from `#[actor_protocol]` blanket-implement
+/// over every `T: ActorTarget<Msg>`, allowing identical ergonomic calls across
+/// single-shard, multi-shard, and runtime-specific handles.
+pub trait ActorTarget<M> {
+    /// Payload returned inside [`SendError`] / [`TrySendError`] on tell failure
+    /// (`M` for direct refs, `()` for protocol-adapting recipients).
+    type TellErrorPayload;
+
+    /// Asynchronously sends `msg` with bounded mailbox backpressure.
+    fn tell_msg(
+        &self,
+        msg: M,
+    ) -> impl Future<Output = Result<(), SendError<Self::TellErrorPayload>>>;
+
+    /// Non-blockingly attempts to enqueue `msg`.
+    fn try_tell_msg(&self, msg: M) -> Result<(), TrySendError<Self::TellErrorPayload>>;
+
+    /// Sends a request constructed with a [`ReplyChannel`] and awaits its reply.
+    fn ask_msg<C: ReplyChannel>(
+        &self,
+        make_msg: impl FnOnce(C) -> M,
+    ) -> impl Future<Output = Result<C::Output, AskError>>;
+
+    /// Non-blockingly enqueues a request constructed with a [`ReplyChannel`] and awaits its reply.
+    fn try_ask_msg<C: ReplyChannel>(
+        &self,
+        make_msg: impl FnOnce(C) -> M,
+    ) -> impl Future<Output = Result<C::Output, AskError>>;
+}
+
+/// Timeout-capable extension of [`ActorTarget<M>`] implemented by runtime actor handles
+/// (`ActorRef<M>`, `Recipient<M>`) that carry an ambient runtime timer.
+pub trait TimedActorTarget<M>: ActorTarget<M> {
+    /// Sends a request with a whole-operation deadline covering mailbox backpressure
+    /// and waiting for the actor's reply.
+    fn ask_msg_timeout<C: ReplyChannel>(
+        &self,
+        duration: Duration,
+        make_msg: impl FnOnce(C) -> M,
+    ) -> impl Future<Output = Result<C::Output, AskError>>;
+}
+
+/// Transport-agnostic entity-sharded send/ask interface implemented by
+/// [`LocalShardRegion`](crate::sharding::LocalShardRegion) and runtime
+/// `ShardRegion` / `ClusteredShardRegion` handles.
+pub trait RegionTarget<Id, M> {
+    /// Asynchronously delivers `msg` to entity `id` with bounded backpressure.
+    fn tell_entity(&self, id: Id, msg: M) -> impl Future<Output = Result<(), ShardError<M>>>;
+
+    /// Non-blockingly attempts to deliver `msg` to entity `id`.
+    fn try_tell_entity(&self, id: Id, msg: M) -> impl Future<Output = Result<(), ShardError<M>>>;
+
+    /// Sends a typed request to entity `id` and awaits its reply.
+    fn ask_entity<C: ReplyChannel>(
+        &self,
+        id: Id,
+        make_msg: impl FnOnce(C) -> M,
+    ) -> impl Future<Output = Result<C::Output, AskError>>;
+}
+
+/// Timeout-capable extension of [`RegionTarget<Id, M>`] implemented by shard regions
+/// that carry a runtime timer.
+pub trait TimedRegionTarget<Id, M>: RegionTarget<Id, M> {
+    /// Sends a typed request to entity `id` with a whole-operation deadline.
+    fn ask_entity_timeout<C: ReplyChannel>(
+        &self,
+        id: Id,
+        duration: Duration,
+        make_msg: impl FnOnce(C) -> M,
+    ) -> impl Future<Output = Result<C::Output, AskError>>;
+}
+
+impl<M> ActorTarget<M> for LocalRef<M> {
+    type TellErrorPayload = M;
+
+    #[inline]
+    fn tell_msg(&self, msg: M) -> impl Future<Output = Result<(), SendError<M>>> {
+        self.tell(msg)
+    }
+
+    #[inline]
+    fn try_tell_msg(&self, msg: M) -> Result<(), TrySendError<M>> {
+        self.try_tell(msg)
+    }
+
+    #[inline]
+    fn ask_msg<C: ReplyChannel>(
+        &self,
+        make_msg: impl FnOnce(C) -> M,
+    ) -> impl Future<Output = Result<C::Output, AskError>> {
+        self.ask(make_msg)
+    }
+
+    #[inline]
+    fn try_ask_msg<C: ReplyChannel>(
+        &self,
+        make_msg: impl FnOnce(C) -> M,
+    ) -> impl Future<Output = Result<C::Output, AskError>> {
+        self.try_ask(make_msg)
+    }
+}
+
+impl<M> ActorTarget<M> for LocalRecipient<M> {
+    type TellErrorPayload = ();
+
+    #[inline]
+    fn tell_msg(&self, msg: M) -> impl Future<Output = Result<(), SendError<()>>> {
+        self.tell(msg)
+    }
+
+    #[inline]
+    fn try_tell_msg(&self, msg: M) -> Result<(), TrySendError<()>> {
+        self.try_tell(msg)
+    }
+
+    #[inline]
+    fn ask_msg<C: ReplyChannel>(
+        &self,
+        make_msg: impl FnOnce(C) -> M,
+    ) -> impl Future<Output = Result<C::Output, AskError>> {
+        self.ask(make_msg)
+    }
+
+    #[inline]
+    fn try_ask_msg<C: ReplyChannel>(
+        &self,
+        make_msg: impl FnOnce(C) -> M,
+    ) -> impl Future<Output = Result<C::Output, AskError>> {
+        self.try_ask(make_msg)
     }
 }
 

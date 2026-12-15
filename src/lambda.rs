@@ -229,6 +229,28 @@ impl<'a, M: 'static> FnContext<'a, M> {
         )
     }
 
+    /// Keyed latest-wins variant of [`Self::pipe_to_self_opt`].
+    pub fn pipe_to_self_keyed_opt<Fut, T, Map>(
+        &mut self,
+        key: impl Into<String>,
+        future: Fut,
+        map: Map,
+    ) -> TimerHandle
+    where
+        Fut: Future<Output = T> + 'static,
+        Map: FnOnce(T) -> Option<M> + 'static,
+    {
+        pipe_to_self_opt_on(
+            self.runtime,
+            self.self_msg_tx,
+            &self.timers,
+            Some(key.into()),
+            self.trace_context,
+            future,
+            map,
+        )
+    }
+
     /// Schedules a one-shot delayed self-message after `delay`.
     pub fn schedule_once(&mut self, delay: Duration, msg: M) -> TimerHandle {
         schedule_once_on(self.runtime, self.self_msg_tx, &self.timers, None, delay, msg)

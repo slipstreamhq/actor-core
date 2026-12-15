@@ -27,7 +27,7 @@ use crate::{
         ActorSysStatus, EntityLifecycleState, EntityObserverEntry, MAX_OBSERVER_TOP_ENTRIES,
         RegionObserverSnapshot,
     },
-    refs::LocalRef,
+    refs::{LocalRef, RegionTarget, TimedRegionTarget},
     reply::{ReplyChannel, ReplyTo},
     runner::{PollBoundary, RunnerHooks, run_actor},
     runtime::{ActorRuntime, timeout},
@@ -912,4 +912,59 @@ where
     });
 
     (addr, victims)
+}
+
+impl<Id, A, F, R, B> RegionTarget<Id, A::Msg> for LocalShardRegion<Id, A, F, R, B>
+where
+    Id: Ord + Clone + 'static,
+    A: Actor,
+    F: Fn(&Id) -> A + 'static,
+    R: ActorRuntime,
+    B: PollBoundary + Clone,
+{
+    #[inline]
+    fn tell_entity(
+        &self,
+        id: Id,
+        msg: A::Msg,
+    ) -> impl Future<Output = Result<(), ShardError<A::Msg>>> {
+        self.tell(id, msg)
+    }
+
+    #[inline]
+    fn try_tell_entity(
+        &self,
+        id: Id,
+        msg: A::Msg,
+    ) -> impl Future<Output = Result<(), ShardError<A::Msg>>> {
+        core::future::ready(self.try_tell(id, msg))
+    }
+
+    #[inline]
+    fn ask_entity<C: ReplyChannel>(
+        &self,
+        id: Id,
+        make_msg: impl FnOnce(C) -> A::Msg,
+    ) -> impl Future<Output = Result<C::Output, AskError>> {
+        self.ask(id, make_msg)
+    }
+}
+
+impl<Id, A, F, R, B> TimedRegionTarget<Id, A::Msg> for LocalShardRegion<Id, A, F, R, B>
+where
+    Id: Ord + Clone + 'static,
+    A: Actor,
+    F: Fn(&Id) -> A + 'static,
+    R: ActorRuntime,
+    B: PollBoundary + Clone,
+{
+    #[inline]
+    fn ask_entity_timeout<C: ReplyChannel>(
+        &self,
+        id: Id,
+        duration: Duration,
+        make_msg: impl FnOnce(C) -> A::Msg,
+    ) -> impl Future<Output = Result<C::Output, AskError>> {
+        self.ask_timeout(id, duration, make_msg)
+    }
 }

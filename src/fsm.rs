@@ -250,6 +250,28 @@ impl<'a, F: StateMachineActor> FsmContext<'a, F> {
         )
     }
 
+    /// Keyed variant of [`Self::pipe_to_self_opt`], cancelling any in-flight task under `key`.
+    pub fn pipe_to_self_keyed_opt<Fut, T, Map>(
+        &mut self,
+        key: impl Into<String>,
+        future: Fut,
+        map: Map,
+    ) -> TimerHandle
+    where
+        Fut: Future<Output = T> + 'static,
+        Map: FnOnce(T) -> Option<F::Msg> + 'static,
+    {
+        pipe_to_self_opt_on(
+            self.runtime,
+            self.self_msg_tx,
+            &self.timers,
+            Some(key.into()),
+            self.trace_context,
+            future,
+            map,
+        )
+    }
+
     /// Schedules a single delayed message delivered to self after `delay`.
     pub fn schedule_once(&mut self, delay: Duration, msg: F::Msg) -> TimerHandle {
         schedule_once_on(self.runtime, self.self_msg_tx, &self.timers, None, delay, msg)

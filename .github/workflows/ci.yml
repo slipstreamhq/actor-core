@@ -34,12 +34,15 @@ jobs:
       - name: Check pure no_std build
         run: |
           cargo check --no-default-features
+          cargo check --no-default-features --features macros
           cargo check --no-default-features --features stream
           cargo check --no-default-features --features postcard
 
       - name: Clippy across feature matrix
         run: |
           cargo clippy --all-targets --no-default-features -- -D warnings
+          cargo clippy --all-targets --features macros -- -D warnings
+          cargo clippy -p actor-core-macros --all-targets -- -D warnings
           cargo clippy --all-targets --features std -- -D warnings
           cargo clippy --all-targets --features sim,std -- -D warnings
           cargo clippy --all-targets --features stream -- -D warnings
@@ -56,6 +59,7 @@ jobs:
           cargo doc --no-default-features --no-deps
           cargo doc --features std --no-deps
           cargo doc --all-features --no-deps
+          cargo doc -p actor-core-macros --no-deps
 
   dst:
     name: Core DST (${{ matrix.os }})

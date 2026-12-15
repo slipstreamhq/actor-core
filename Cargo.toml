@@ -10,13 +10,15 @@ name         = "actor-core"
 readme       = "README.md"
 repository   = "https://github.com/slipstreamhq/actor-core"
 rust-version = "1.92"
-version      = "0.1.0"
+version      = "0.2.0"
 
 [workspace]
+members = [".", "actor-core-macros"]
 exclude = ["verification"]
 
 [features]
 default    = []
+macros     = ["dep:actor-core-macros"]
 postcard   = ["dep:postcard", "dep:serde"]
 serde-json = ["std", "dep:serde", "dep:serde_json"]
 sim        = []
@@ -25,6 +27,7 @@ stream     = []
 tracing    = ["dep:tracing"]
 
 [dependencies]
+actor-core-macros = { version = "0.2.0", path = "actor-core-macros", optional = true }
 crdt-core         = "0.1.0"
 credit-flow       = "0.1.0"
 journal-core      = "0.1.0"
@@ -44,6 +47,10 @@ required-features = ["sim"]
 [[test]]
 name              = "loom_production"
 required-features = ["std"]
+
+[[test]]
+name              = "macros"
+required-features = ["macros", "sim", "std", "postcard"]
 
 [target.'cfg(loom)'.dependencies]
 loom = { version = "0.7", features = ["futures"] }

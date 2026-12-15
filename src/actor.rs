@@ -636,6 +636,30 @@ impl<A: Actor> ActorContext<A> {
         )
     }
 
+    /// Keyed variant of [`Self::pipe_to_self_opt`]: starting a new piped future under `key`
+    /// automatically cancels any previously in-flight task under `key`, and drops the result
+    /// silently if `map` returns `None`.
+    pub fn pipe_to_self_keyed_opt<F, T, Map>(
+        &mut self,
+        key: impl Into<String>,
+        future: F,
+        map: Map,
+    ) -> TimerHandle
+    where
+        F: Future<Output = T> + 'static,
+        Map: FnOnce(T) -> Option<A::Msg> + 'static,
+    {
+        pipe_to_self_opt_on(
+            &self.runtime,
+            &self.self_msg_tx,
+            &self.timers,
+            Some(key.into()),
+            self.trace_context,
+            future,
+            map,
+        )
+    }
+
     /// Schedules a single delayed self-message delivered after `delay`.
     ///
     /// Automatically cancelled if this actor stops or restarts before `delay` elapses,
@@ -1005,6 +1029,16 @@ pub(crate) fn cancel_timer_key_on(timers: &Rc<RefCell<TimerRegistry>>, key: &str
     }
 }
 
+struct TimerFinishGuard {
+    handle: TimerHandle,
+}
+
+impl Drop for TimerFinishGuard {
+    fn drop(&mut self) {
+        self.handle.mark_finished();
+    }
+}
+
 pub(crate) fn spawn_linked_on<F>(
     runtime: &RuntimeHandle,
     timers: &Rc<RefCell<TimerRegistry>>,
@@ -1016,6 +1050,9 @@ where
     let handle = TimerHandle::new();
     let cancel_handle = handle.clone();
     runtime.spawn_local(async move {
+        let _finish = TimerFinishGuard {
+            handle: cancel_handle.clone(),
+        };
         let mut fut = pin!(future);
         let mut cancel = pin!(cancel_handle.wait_cancelled());
         poll_fn(|cx| {
@@ -1028,7 +1065,6 @@ where
             Poll::Pending
         })
         .await;
-        cancel_handle.mark_finished();
     });
     register_timer_handle(timers, None, handle.clone());
     handle
@@ -1055,6 +1091,9 @@ where
     register_timer_handle(timers, key, handle.clone());
 
     runtime.spawn_local(async move {
+        let _finish = TimerFinishGuard {
+            handle: cancel_handle.clone(),
+        };
         let output = {
             let mut fut = pin!(future);
             let mut cancel = pin!(cancel_handle.wait_cancelled());
@@ -1073,15 +1112,12 @@ where
         };
 
         let Some(val) = output else {
-            cancel_handle.mark_finished();
             return;
         };
         if cancel_handle.is_cancelled() {
-            cancel_handle.mark_finished();
             return;
         }
         let Some(msg) = map(val) else {
-            cancel_handle.mark_finished();
             return;
         };
 
@@ -1097,7 +1133,6 @@ where
             Poll::Pending
         })
         .await;
-        cancel_handle.mark_finished();
     });
 
     handle
@@ -1119,6 +1154,9 @@ pub(crate) fn schedule_signal_timer_on(
     register_timer_handle(timers, key, handle.clone());
 
     runtime.spawn_local(async move {
+        let _finish = TimerFinishGuard {
+            handle: timer.clone(),
+        };
         let cancelled = {
             let mut sleep = pin!(rt.sleep(delay));
             let mut cancel = pin!(timer.wait_cancelled());
@@ -1136,7 +1174,6 @@ pub(crate) fn schedule_signal_timer_on(
         if !cancelled && !timer.is_cancelled() {
             sig_tx(SystemSignal::Timer(token));
         }
-        timer.mark_finished();
     });
 
     handle
@@ -1158,6 +1195,9 @@ pub(crate) fn schedule_once_on<M: 'static>(
     register_timer_handle(timers, key, handle.clone());
 
     runtime.spawn_local(async move {
+        let _finish = TimerFinishGuard {
+            handle: timer.clone(),
+        };
         let cancelled = {
             let mut sleep = pin!(rt.sleep(delay));
             let mut cancel = pin!(timer.wait_cancelled());
@@ -1173,7 +1213,6 @@ pub(crate) fn schedule_once_on<M: 'static>(
             .await
         };
         if cancelled || timer.is_cancelled() {
-            timer.mark_finished();
             return;
         }
         let mut send_fut = tx.send_self(msg);
@@ -1188,7 +1227,6 @@ pub(crate) fn schedule_once_on<M: 'static>(
             Poll::Pending
         })
         .await;
-        timer.mark_finished();
     });
 
     handle
@@ -1213,6 +1251,9 @@ where
     register_timer_handle(timers, key, handle.clone());
 
     runtime.spawn_local(async move {
+        let _finish = TimerFinishGuard {
+            handle: timer.clone(),
+        };
         loop {
             let cancelled = if interval.is_zero() {
                 if timer.is_cancelled() {
@@ -1257,7 +1298,6 @@ where
                 break;
             }
         }
-        timer.mark_finished();
     });
 
     handle

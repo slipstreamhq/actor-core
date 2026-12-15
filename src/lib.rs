@@ -109,7 +109,9 @@ pub use crate::{
         MAX_VIRTUAL_NODES, ReceptionistError, RouterError, RoutingStrategy, ServiceKey,
         SubscriptionId,
     },
-    refs::{LocalRecipient, LocalRef},
+    refs::{
+        ActorTarget, LocalRecipient, LocalRef, RegionTarget, TimedActorTarget, TimedRegionTarget,
+    },
     reliable::{
         ConsumerConfirmEvent, ConsumerDecision, DEFAULT_MAX_TRACKED_PRODUCERS, DeliveryAck,
         DeliveryAckCodec, DeliveryEnvelope, ProducerEvent, ReliableConsumerState,
@@ -241,6 +243,26 @@ pub use crate::serde_codecs::DEFAULT_MAX_CODEC_BYTES;
 
 #[cfg(feature = "postcard")]
 pub use crate::serde_codecs::{PostcardCodec, decode_reply_postcard, encode_reply_postcard};
+
+#[cfg(feature = "macros")]
+pub use actor_core_macros::actor_protocol;
+
+/// Internal re-exports used by generated `#[actor_protocol]` expansions so
+/// user crates work identically under `#![no_std]` and `std` without naming
+/// collisions.
+#[doc(hidden)]
+pub mod __private {
+    pub use alloc::{string::String, vec::Vec};
+    pub use core::{
+        clone::Clone,
+        convert::Infallible,
+        future::Future,
+        marker::{Send, Sync},
+        option::Option,
+        result::Result,
+        time::Duration,
+    };
+}
 
 #[cfg(feature = "serde-json")]
 pub use crate::serde_codecs::{JsonCodec, decode_reply_json, encode_reply_json};

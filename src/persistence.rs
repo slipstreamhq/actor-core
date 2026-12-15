@@ -565,6 +565,28 @@ impl<'a, P: PersistentActor> PersistContext<'a, P> {
         )
     }
 
+    /// Keyed variant of [`Self::pipe_to_self_opt`], cancelling any in-flight task under `key`.
+    pub fn pipe_to_self_keyed_opt<F, T, Map>(
+        &mut self,
+        key: impl Into<String>,
+        future: F,
+        map: Map,
+    ) -> TimerHandle
+    where
+        F: Future<Output = T> + 'static,
+        Map: FnOnce(T) -> Option<P::Command> + 'static,
+    {
+        pipe_to_self_opt_on(
+            self.runtime,
+            self.self_msg_tx,
+            &self.timers,
+            Some(key.into()),
+            self.trace_context,
+            future,
+            map,
+        )
+    }
+
     /// Schedules a single delayed command delivered to self after `delay`.
     pub fn schedule_once(&mut self, delay: Duration, cmd: P::Command) -> TimerHandle {
         schedule_once_on(self.runtime, self.self_msg_tx, &self.timers, None, delay, cmd)
