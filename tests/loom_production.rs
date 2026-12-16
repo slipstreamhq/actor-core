@@ -12,9 +12,10 @@
 use std::sync::Arc;
 
 use actor_core::{
-    ActorId, AskError, ExitReason, HeirError, Incarnation, LocalId, MailboxConfig, MailboxItem,
-    MailboxReceiver, MessagePriority, NodeId, OverflowPolicy, ReplyTo, SendError, ShardId,
-    SharedHeirSlot, SystemSignal, shared_mailbox, shared_priority_mailbox,
+    ActorId, AskError, DeadLetterReason, ExitReason, HeirError, Incarnation, LocalId,
+    MailboxConfig, MailboxItem, MailboxReceiver, MessagePriority, NodeId, OverflowPolicy, ReplyTo,
+    SendError, ShardId, SharedHeirSlot, SystemSignal, shared_mailbox,
+    shared_mailbox_with_dead_letters, shared_priority_mailbox,
 };
 use loom::sync::atomic::{AtomicUsize, Ordering};
 
@@ -276,6 +277,108 @@ fn loom_prod_shared_source_queue_and_kill_switch() {
             fires.load(Ordering::SeqCst),
             1,
             "SharedKillSwitch callback must fire exactly once under every attach/shutdown race"
+        );
+    });
+}
+
+#[test]
+fn loom_prod_shared_mailbox_batched_dekker_backpressure_no_lost_wakeup() {
+    loom::model(|| {
+        // Capacity 4 activates consumer batching (`batch_cap == 2`).
+        let (tx, rx) = shared_mailbox::<u32>(actor_id(5), MailboxConfig::bounded(4));
+        tx.try_send(1).unwrap();
+        tx.try_send(2).unwrap();
+        tx.try_send(3).unwrap();
+        tx.try_send(4).unwrap();
+
+        // First pop steals [2, 3] into `rx.local` (`local_remaining == 2`) while [4] stays shared.
+        assert!(matches!(rx.try_recv(), Some(MailboxItem::User(1))));
+        // Refill shared queue to capacity (`user_queue = [4, 5]`, `local_remaining = 2` -> full).
+        tx.try_send(5).unwrap();
+        assert_eq!(tx.metrics().user_len, 4);
+
+        // Concurrent producer hits full and races `has_send_waiters` against consumer's SINGLE local pop.
+        let tx_blocked = tx.clone();
+        let t_send = loom::thread::spawn(move || loom::future::block_on(tx_blocked.send(6)));
+
+        // Pop ONLY item `2` from `rx.local` (never draining `state.user_queue`), then join `t_send`
+        // BEFORE popping anything else so no later state-lock pop can mask a lost Dekker wakeup!
+        assert!(matches!(rx.try_recv(), Some(MailboxItem::User(2))));
+        assert_eq!(t_send.join().unwrap(), Ok(()));
+
+        // Now drain remaining items and verify strict FIFO ordering.
+        let mut rest = Vec::with_capacity(4);
+        for _ in 0..4 {
+            match rx.try_recv() {
+                Some(MailboxItem::User(v)) => rest.push(v),
+                other => panic!("unexpected mailbox item: {other:?}"),
+            }
+        }
+        assert_eq!(rest, vec![3, 4, 5, 6]);
+        assert_eq!(rx.user_len(), 0);
+    });
+}
+
+#[test]
+fn loom_prod_shared_mailbox_batched_system_preemption_and_close_unread() {
+    // Sub-model 1: SystemSignal strictly preempts items cached in `rx.local`.
+    loom::model(|| {
+        let (tx, rx) = shared_mailbox::<u32>(actor_id(6), MailboxConfig::bounded(4));
+        tx.try_send(1).unwrap();
+        tx.try_send(2).unwrap();
+        tx.try_send(3).unwrap();
+
+        // Pop 1 -> steals [2, 3] into `rx.local`.
+        assert!(matches!(rx.try_recv(), Some(MailboxItem::User(1))));
+
+        let tx_sys = tx.clone();
+        let t_sys = loom::thread::spawn(move || {
+            let _ = tx_sys.send_system(SystemSignal::Stop);
+        });
+        t_sys.join().unwrap();
+
+        // Once send_system happens-before try_recv, Stop must strictly preempt cached [2, 3].
+        assert!(matches!(
+            rx.try_recv(),
+            Some(MailboxItem::System(SystemSignal::Stop))
+        ));
+        assert!(matches!(rx.try_recv(), Some(MailboxItem::User(2))));
+        assert!(matches!(rx.try_recv(), Some(MailboxItem::User(3))));
+    });
+
+    // Sub-model 2: Concurrent send + close while items sit in `rx.local` reports exact UnreadOnClose.
+    loom::model(|| {
+        let unread_reported = Arc::new(AtomicUsize::new(0));
+        let unread_cb = Arc::clone(&unread_reported);
+        let (tx, rx) = shared_mailbox_with_dead_letters::<u32>(
+            actor_id(7),
+            MailboxConfig::bounded(4),
+            Some(std::sync::Arc::new(move |ev| {
+                if let DeadLetterReason::UnreadOnClose(n) = ev.reason {
+                    unread_cb.fetch_add(n, Ordering::SeqCst);
+                }
+            })),
+        );
+        tx.try_send(1).unwrap();
+        tx.try_send(2).unwrap();
+        tx.try_send(3).unwrap();
+        // Pop 1 -> steals [2, 3] into `rx.local`.
+        assert!(matches!(rx.try_recv(), Some(MailboxItem::User(1))));
+
+        let tx_send = tx.clone();
+        let t_send = loom::thread::spawn(move || tx_send.try_send(4));
+        let t_close = loom::thread::spawn(move || {
+            rx.close(Incarnation(0), ExitReason::Normal);
+        });
+
+        let send_ok = t_send.join().unwrap().is_ok();
+        t_close.join().unwrap();
+
+        let expected_unread = if send_ok { 3 } else { 2 };
+        assert_eq!(
+            unread_reported.load(Ordering::SeqCst),
+            expected_unread,
+            "UnreadOnClose must include both local-cached and shared unread items"
         );
     });
 }

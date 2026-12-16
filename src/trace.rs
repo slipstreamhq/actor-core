@@ -512,6 +512,7 @@ impl FromStr for TraceContext {
 
 #[cfg(feature = "std")]
 std::thread_local! {
+    static HAS_TRACE_CONTEXT: Cell<bool> = const { Cell::new(false) };
     static CURRENT_TRACE_CONTEXT: Cell<Option<TraceContext>> = const { Cell::new(None) };
 }
 
@@ -520,6 +521,9 @@ std::thread_local! {
 pub fn current_trace_context() -> Option<TraceContext> {
     #[cfg(feature = "std")]
     {
+        if !HAS_TRACE_CONTEXT.with(Cell::get) {
+            return None;
+        }
         CURRENT_TRACE_CONTEXT.with(Cell::get)
     }
     #[cfg(not(feature = "std"))]
@@ -533,13 +537,21 @@ pub fn current_trace_context() -> Option<TraceContext> {
 #[derive(Debug)]
 pub struct TraceScopeGuard {
     prev: Option<TraceContext>,
+    changed: bool,
 }
 
 #[cfg(feature = "std")]
 impl Drop for TraceScopeGuard {
     #[inline]
     fn drop(&mut self) {
-        CURRENT_TRACE_CONTEXT.with(|slot| slot.set(self.prev));
+        if self.changed {
+            CURRENT_TRACE_CONTEXT.with(|slot| slot.set(self.prev));
+            HAS_TRACE_CONTEXT.with(|flag| flag.set(self.prev.is_some()));
+        } else if HAS_TRACE_CONTEXT.with(Cell::get) {
+            // Defensive restore in case user code leaked an inner TraceScopeGuard via mem::forget.
+            CURRENT_TRACE_CONTEXT.with(|slot| slot.set(None));
+            HAS_TRACE_CONTEXT.with(|flag| flag.set(false));
+        }
     }
 }
 
@@ -548,8 +560,18 @@ impl Drop for TraceScopeGuard {
 #[cfg(feature = "std")]
 #[inline]
 pub fn enter_trace_context(trace: Option<TraceContext>) -> TraceScopeGuard {
+    if trace.is_none() && !HAS_TRACE_CONTEXT.with(Cell::get) {
+        return TraceScopeGuard {
+            prev: None,
+            changed: false,
+        };
+    }
     let prev = CURRENT_TRACE_CONTEXT.with(|slot| slot.replace(trace));
-    TraceScopeGuard { prev }
+    HAS_TRACE_CONTEXT.with(|flag| flag.set(trace.is_some()));
+    TraceScopeGuard {
+        prev,
+        changed: true,
+    }
 }
 
 /// Runs `fut` with `trace` installed as the ambient thread-local [`TraceContext`] across every

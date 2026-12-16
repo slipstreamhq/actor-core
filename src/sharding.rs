@@ -29,8 +29,8 @@ use crate::{
     },
     refs::{LocalRef, RegionTarget, TimedRegionTarget},
     reply::{ReplyChannel, ReplyTo},
-    runner::{PollBoundary, RunnerHooks, run_actor},
-    runtime::{ActorRuntime, timeout},
+    runner::{PollBoundary, RunnerHooks, run_actor_with_handles},
+    runtime::{ActorRuntime, RuntimeHandle, timeout},
     supervision::{ActorConfig, SupervisionStrategy},
     trace::{TraceContext, current_trace_context},
 };
@@ -170,10 +170,161 @@ impl EntityConfig {
     }
 }
 
+const LRU_NONE: usize = usize::MAX;
+
+struct LruNode<Id> {
+    id: Id,
+    prev: usize,
+    next: usize,
+}
+
+/// O(1) indexed doubly-linked LRU list (`#![forbid(unsafe_code)]`, `#![no_std]` + `alloc`).
+///
+/// Replaces `BTreeMap<u64, Id>` so warm entity hits update recency in O(1) with zero
+/// `Id::clone()` and zero tree node allocations/rebalancing.
+struct LruList<Id> {
+    nodes: Vec<Option<LruNode<Id>>>,
+    free: Vec<usize>,
+    head: usize,
+    tail: usize,
+    len: usize,
+}
+
+impl<Id> LruList<Id> {
+    const fn new() -> Self {
+        Self {
+            nodes: Vec::new(),
+            free: Vec::new(),
+            head: LRU_NONE,
+            tail: LRU_NONE,
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn push_mru(&mut self, id: Id) -> usize {
+        let idx = if let Some(slot) = self.free.pop() {
+            slot
+        } else {
+            let slot = self.nodes.len();
+            self.nodes.push(None);
+            slot
+        };
+        let old_tail = self.tail;
+        self.nodes[idx] = Some(LruNode {
+            id,
+            prev: old_tail,
+            next: LRU_NONE,
+        });
+        if old_tail != LRU_NONE {
+            if let Some(tail_node) = self.nodes[old_tail].as_mut() {
+                tail_node.next = idx;
+            }
+        } else {
+            self.head = idx;
+        }
+        self.tail = idx;
+        self.len += 1;
+        idx
+    }
+
+    #[inline]
+    fn touch(&mut self, idx: usize) {
+        if idx == LRU_NONE || idx == self.tail {
+            return;
+        }
+        let (prev, next) = match self.nodes.get(idx).and_then(Option::as_ref) {
+            Some(node) => (node.prev, node.next),
+            None => return,
+        };
+        if prev != LRU_NONE {
+            if let Some(p) = self.nodes[prev].as_mut() {
+                p.next = next;
+            }
+        } else {
+            self.head = next;
+        }
+        if next != LRU_NONE
+            && let Some(n) = self.nodes[next].as_mut()
+        {
+            n.prev = prev;
+        }
+        let old_tail = self.tail;
+        if let Some(node) = self.nodes[idx].as_mut() {
+            node.prev = old_tail;
+            node.next = LRU_NONE;
+        }
+        if old_tail != LRU_NONE {
+            if let Some(t) = self.nodes[old_tail].as_mut() {
+                t.next = idx;
+            }
+        } else {
+            self.head = idx;
+        }
+        self.tail = idx;
+    }
+
+    #[inline]
+    fn remove(&mut self, idx: usize) -> Option<Id> {
+        if idx == LRU_NONE {
+            return None;
+        }
+        let node = self.nodes.get_mut(idx)?.take()?;
+        if node.prev != LRU_NONE {
+            if let Some(p) = self.nodes[node.prev].as_mut() {
+                p.next = node.next;
+            }
+        } else {
+            self.head = node.next;
+        }
+        if node.next != LRU_NONE {
+            if let Some(n) = self.nodes[node.next].as_mut() {
+                n.prev = node.prev;
+            }
+        } else {
+            self.tail = node.prev;
+        }
+        self.len -= 1;
+        self.free.push(idx);
+        Some(node.id)
+    }
+
+    fn pop_lru_except(&mut self, protect: &Id) -> Option<Id>
+    where
+        Id: PartialEq,
+    {
+        let mut cursor = self.head;
+        while cursor != LRU_NONE {
+            let (matches_protect, next) = match self.nodes[cursor].as_ref() {
+                Some(node) => (node.id == *protect, node.next),
+                None => break,
+            };
+            if !matches_protect {
+                return self.remove(cursor);
+            }
+            cursor = next;
+        }
+        None
+    }
+
+    fn clear(&mut self) {
+        self.nodes.clear();
+        self.free.clear();
+        self.head = LRU_NONE;
+        self.tail = LRU_NONE;
+        self.len = 0;
+    }
+}
+
 enum EntitySlot<M> {
     Active {
         addr: LocalRef<M>,
-        last_access: u64,
+        lru_idx: usize,
     },
     Passivating {
         pending: VecDeque<(M, Option<TraceContext>)>,
@@ -190,10 +341,12 @@ where
     factory: F,
     runtime: R,
     boundary: B,
+    runtime_handle: RuntimeHandle,
+    dyn_boundary: Rc<dyn PollBoundary>,
     services: ShardServices,
     entities: BTreeMap<Id, EntitySlot<A::Msg>>,
-    lru_clock: u64,
-    lru_order: BTreeMap<u64, Id>,
+    active_count: usize,
+    lru_list: LruList<Id>,
     evictions_total: u64,
     closing: bool,
     shutdown_waiters: Vec<Waker>,
@@ -207,20 +360,9 @@ where
     R: ActorRuntime,
     B: PollBoundary + Clone,
 {
-    fn next_lru_tick(&mut self) -> u64 {
-        self.lru_clock = self.lru_clock.wrapping_add(1).max(1);
-        self.lru_clock
-    }
-
-    fn touch_active(&mut self, id: &Id) {
-        if let Some(EntitySlot::Active { last_access, .. }) = self.entities.get_mut(id) {
-            let old = *last_access;
-            self.lru_order.remove(&old);
-            self.lru_clock = self.lru_clock.wrapping_add(1).max(1);
-            let tick = self.lru_clock;
-            *last_access = tick;
-            self.lru_order.insert(tick, id.clone());
-        }
+    #[inline]
+    fn lru_enabled(&self) -> bool {
+        self.config.effective_max_entities().is_some()
     }
 
     fn collect_lru_evictions(&mut self, protect: &Id) -> Vec<LocalRef<A::Msg>> {
@@ -228,16 +370,10 @@ where
             return Vec::new();
         };
         let mut victims = Vec::new();
-        while self.lru_order.len() > cap {
-            let victim_pair = self
-                .lru_order
-                .iter()
-                .find(|(_, candidate)| *candidate != protect)
-                .map(|(&tick, id)| (tick, id.clone()));
-            let Some((tick, victim_id)) = victim_pair else {
+        while self.lru_list.len() > cap {
+            let Some(victim_id) = self.lru_list.pop_lru_except(protect) else {
                 break;
             };
-            self.lru_order.remove(&tick);
             if let Some(slot @ EntitySlot::Active { .. }) = self.entities.get_mut(&victim_id) {
                 let prev = core::mem::replace(
                     slot,
@@ -247,6 +383,7 @@ where
                     },
                 );
                 if let EntitySlot::Active { addr, .. } = prev {
+                    self.active_count = self.active_count.saturating_sub(1);
                     self.evictions_total = self.evictions_total.saturating_add(1);
                     victims.push(addr);
                 }
@@ -349,17 +486,22 @@ where
         boundary: B,
         services: ShardServices,
     ) -> Self {
+        let id_gen = Rc::new(ActorIdGenerator::new(node, shard));
+        let runtime_handle = RuntimeHandle::new(runtime.clone(), Rc::clone(&id_gen));
+        let dyn_boundary: Rc<dyn PollBoundary> = Rc::new(boundary.clone());
         Self {
             inner: Rc::new(RefCell::new(RegionInner {
-                id_gen: Rc::new(ActorIdGenerator::new(node, shard)),
+                id_gen,
                 config,
                 factory,
                 runtime,
                 boundary,
+                runtime_handle,
+                dyn_boundary,
                 services,
                 entities: BTreeMap::new(),
-                lru_clock: 0,
-                lru_order: BTreeMap::new(),
+                active_count: 0,
+                lru_list: LruList::new(),
                 evictions_total: 0,
                 closing: false,
                 shutdown_waiters: Vec::new(),
@@ -376,7 +518,7 @@ where
     /// Returns the number of currently active (non-passivating) entities.
     #[inline]
     pub fn active_entity_count(&self) -> usize {
-        self.inner.borrow().lru_order.len()
+        self.inner.borrow().active_count
     }
 
     /// Returns the cumulative number of LRU passivations triggered by `max_entities`.
@@ -408,8 +550,11 @@ where
                         },
                     );
                     match prev {
-                        EntitySlot::Active { addr, last_access } => {
-                            inner.lru_order.remove(&last_access);
+                        EntitySlot::Active { addr, lru_idx } => {
+                            inner.active_count = inner.active_count.saturating_sub(1);
+                            if lru_idx != LRU_NONE {
+                                inner.lru_list.remove(lru_idx);
+                            }
                             Some(addr)
                         }
                         EntitySlot::Passivating { .. } => None,
@@ -433,17 +578,35 @@ where
             if inner.closing {
                 return ActiveLookup::Closing;
             }
-            match inner.entities.get(id) {
-                Some(EntitySlot::Active { addr, .. }) => {
-                    let addr = addr.clone();
-                    inner.touch_active(id);
-                    return ActiveLookup::Active {
-                        addr,
-                        freshly_spawned: false,
-                    };
+            let lru_enabled = inner.lru_enabled();
+            if lru_enabled {
+                let RegionInner {
+                    entities, lru_list, ..
+                } = &mut *inner;
+                match entities.get(id) {
+                    Some(EntitySlot::Active { addr, lru_idx }) => {
+                        let addr = addr.clone();
+                        let idx = *lru_idx;
+                        lru_list.touch(idx);
+                        return ActiveLookup::Active {
+                            addr,
+                            freshly_spawned: false,
+                        };
+                    }
+                    Some(EntitySlot::Passivating { .. }) => return ActiveLookup::Passivating,
+                    None => {}
                 }
-                Some(EntitySlot::Passivating { .. }) => return ActiveLookup::Passivating,
-                None => {}
+            } else {
+                match inner.entities.get(id) {
+                    Some(EntitySlot::Active { addr, .. }) => {
+                        return ActiveLookup::Active {
+                            addr: addr.clone(),
+                            freshly_spawned: false,
+                        };
+                    }
+                    Some(EntitySlot::Passivating { .. }) => return ActiveLookup::Passivating,
+                    None => {}
+                }
             }
 
             let (addr, victims) =
@@ -490,10 +653,16 @@ where
                     Route::Closed(msg)
                 } else {
                     let buf_cap = inner.config.effective_passivating_buffer();
-                    match inner.entities.get_mut(&id) {
-                        Some(EntitySlot::Active { addr, .. }) => {
+                    let lru_enabled = inner.lru_enabled();
+                    let RegionInner {
+                        entities, lru_list, ..
+                    } = &mut *inner;
+                    match entities.get_mut(&id) {
+                        Some(EntitySlot::Active { addr, lru_idx }) => {
                             let addr = addr.clone();
-                            inner.touch_active(&id);
+                            if lru_enabled {
+                                lru_list.touch(*lru_idx);
+                            }
                             Route::SendActive(addr, false, msg, Vec::new())
                         }
                         Some(EntitySlot::Passivating { pending, .. }) => {
@@ -683,7 +852,8 @@ where
                     }
                 }
             }
-            inner.lru_order.clear();
+            inner.active_count = 0;
+            inner.lru_list.clear();
             (addrs, waiters, dropped_pending)
         };
         drop(dropped_pending);
@@ -800,16 +970,25 @@ where
         let _ = addr.try_tell_traced(msg, trace);
     }
 
-    let tick = inner.next_lru_tick();
-    inner.lru_order.insert(tick, entity_id.clone());
+    let lru_enabled = inner.lru_enabled();
+    let lru_idx = if lru_enabled {
+        inner.lru_list.push_mru(entity_id.clone())
+    } else {
+        LRU_NONE
+    };
     inner.entities.insert(
         entity_id.clone(),
         EntitySlot::Active {
             addr: addr.clone(),
-            last_access: tick,
+            lru_idx,
         },
     );
-    let victims = inner.collect_lru_evictions(&entity_id);
+    inner.active_count += 1;
+    let victims = if lru_enabled {
+        inner.collect_lru_evictions(&entity_id)
+    } else {
+        Vec::new()
+    };
 
     let actor_config = ActorConfig {
         mailbox: inner.config.mailbox,
@@ -820,6 +999,8 @@ where
 
     let runtime = inner.runtime.clone();
     let boundary = inner.boundary.clone();
+    let runtime_handle = inner.runtime_handle.clone();
+    let dyn_boundary = Rc::clone(&inner.dyn_boundary);
 
     let signal_tx: crate::actor::SignalSender = Rc::new(move |sig| {
         let _ = tx.send_system(sig);
@@ -863,8 +1044,11 @@ where
                     let sw = inner.wake_shutdown_if_empty();
                     (waiters, sw, pending, Vec::new())
                 }
-                Some(EntitySlot::Active { last_access, .. }) => {
-                    inner.lru_order.remove(&last_access);
+                Some(EntitySlot::Active { lru_idx, .. }) => {
+                    inner.active_count = inner.active_count.saturating_sub(1);
+                    if lru_idx != LRU_NONE {
+                        inner.lru_list.remove(lru_idx);
+                    }
                     let sw = inner.wake_shutdown_if_empty();
                     (Vec::new(), sw, VecDeque::new(), Vec::new())
                 }
@@ -897,7 +1081,7 @@ where
     let self_local = Some(addr.clone());
     let rt_spawn = runtime.clone();
     rt_spawn.spawn_local(async move {
-        let _ = run_actor(
+        let _ = run_actor_with_handles(
             actor_id,
             factory,
             rx,
@@ -906,6 +1090,8 @@ where
             actor_config,
             runtime,
             boundary,
+            runtime_handle,
+            dyn_boundary,
             hooks,
         )
         .await;

@@ -10,7 +10,7 @@ name         = "actor-core"
 readme       = "README.md"
 repository   = "https://github.com/slipstreamhq/actor-core"
 rust-version = "1.92"
-version      = "0.2.0"
+version      = "0.2.1"
 
 [workspace]
 members = [".", "actor-core-macros"]
@@ -30,7 +30,7 @@ tracing    = ["dep:tracing"]
 actor-core-macros = { version = "0.2.0", path = "actor-core-macros", optional = true }
 crdt-core         = "0.1.0"
 credit-flow       = "0.1.0"
-journal-core      = "0.1.0"
+journal-core      = "0.1.1"
 postcard          = { version = "1", default-features = false, features = ["alloc"], optional = true }
 raft-core         = { package = "raft-fsm", version = "0.1.0" }
 reliable-delivery = "0.1.0"
@@ -39,6 +39,14 @@ serde_json        = { version = "1", optional = true }
 swim-core         = { package = "swim-gossip", version = "0.1.0" }
 tablet-topology   = "0.1.0"
 tracing           = { version = "0.1", default-features = false, optional = true }
+
+[dev-dependencies]
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+
+[[bench]]
+name              = "core_micro"
+harness           = false
+required-features = ["sim", "std"]
 
 [[test]]
 name              = "dst"

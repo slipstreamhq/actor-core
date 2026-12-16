@@ -12376,3 +12376,215 @@ fn fn_actor_async_fn_actor_and_stream_lambda_adapters_dst() {
         }
     });
 }
+
+#[test]
+fn hot_path_edge_cases_lru_slab_drain_idle_cancel_order_and_leaked_trace_guard() {
+    let rt = SimRuntime::new();
+    let id_gen = Rc::new(ActorIdGenerator::new(NodeId::LOCAL, ShardId::LOCAL));
+
+    // 1. O(1) LruList edge cases: max_entities = Some(1), MRU touch no-op, middle/head/tail removal,
+    //    and accurate active_entity_count under both bounded and unlimited configs.
+    {
+        struct Ping;
+        struct PingActor;
+        impl Actor for PingActor {
+            type Msg = Ping;
+            type Error = Infallible;
+            async fn handle(&mut self, _: Ping, _: &mut ActorContext<Self>) -> Result<(), Infallible> {
+                Ok(())
+            }
+        }
+
+        // max_entities = Some(1): touching sole active entity and evicting on second entity.
+        let region_1 = LocalShardRegion::new(
+            NodeId::LOCAL,
+            ShardId::LOCAL,
+            EntityConfig::default().with_max_entities(Some(1)),
+            |_: &u64| PingActor,
+            rt.clone(),
+            NoCatchBoundary,
+        );
+        region_1.try_tell(1, Ping).unwrap();
+        region_1.try_tell(1, Ping).unwrap(); // MRU tail no-op
+        rt.run_until_idle();
+        assert_eq!(region_1.active_entity_count(), 1);
+        region_1.try_tell(2, Ping).unwrap();
+        rt.run_until_idle();
+        assert_eq!(region_1.active_entity_count(), 1);
+        assert_eq!(region_1.lru_evictions_total(), 1);
+        assert!(!region_1.contains_entity(&1));
+        assert!(region_1.contains_entity(&2));
+        let r1 = region_1.clone();
+        rt.block_on(async move { r1.shutdown().await });
+        assert_eq!(region_1.active_entity_count(), 0);
+
+        // max_entities = Some(3): touch head, touch middle, passivate middle, evict LRU.
+        let region_3 = LocalShardRegion::new(
+            NodeId::LOCAL,
+            ShardId::LOCAL,
+            EntityConfig::default().with_max_entities(Some(3)),
+            |_: &u64| PingActor,
+            rt.clone(),
+            NoCatchBoundary,
+        );
+        for id in [10u64, 20, 30] {
+            region_3.try_tell(id, Ping).unwrap();
+        }
+        rt.run_until_idle();
+        assert_eq!(region_3.active_entity_count(), 3);
+        // Touch head (10) -> order becomes [20, 30, 10]
+        region_3.try_tell(10, Ping).unwrap();
+        // Touch middle (30) -> order becomes [20, 10, 30]
+        region_3.try_tell(30, Ping).unwrap();
+        // Explicitly passivate middle (10) -> order becomes [20, 30]
+        assert!(region_3.passivate_entity(&10));
+        rt.run_until_idle();
+        assert_eq!(region_3.active_entity_count(), 2);
+        // Activate 40 and 50 -> cap 3 evicts 20 (the true LRU), keeping [30, 40, 50]
+        region_3.try_tell(40, Ping).unwrap();
+        region_3.try_tell(50, Ping).unwrap();
+        rt.run_until_idle();
+        assert_eq!(region_3.active_entity_count(), 3);
+        assert!(!region_3.contains_entity(&20));
+        assert!(region_3.contains_entity(&30));
+        assert!(region_3.contains_entity(&40));
+        assert!(region_3.contains_entity(&50));
+        let r3 = region_3.clone();
+        rt.block_on(async move { r3.shutdown().await });
+        assert_eq!(region_3.active_entity_count(), 0);
+
+        // Unlimited region still tracks active_entity_count accurately without LRU overhead.
+        let region_unlim = LocalShardRegion::new(
+            NodeId::LOCAL,
+            ShardId::LOCAL,
+            EntityConfig::default().with_max_entities(None),
+            |_: &u64| PingActor,
+            rt.clone(),
+            NoCatchBoundary,
+        );
+        for id in 0..5u64 {
+            region_unlim.try_tell(id, Ping).unwrap();
+        }
+        rt.run_until_idle();
+        assert_eq!(region_unlim.active_entity_count(), 5);
+        assert!(region_unlim.passivate_entity(&2));
+        rt.run_until_idle();
+        assert_eq!(region_unlim.active_entity_count(), 4);
+        let ru = region_unlim.clone();
+        rt.block_on(async move { ru.shutdown().await });
+        assert_eq!(region_unlim.active_entity_count(), 0);
+    }
+
+    // 2. Direct rx.mark_draining() stops actors cleanly both with and without idle_timeout.
+    for idle_timeout in [None, Some(Duration::from_secs(10))] {
+        struct NoopActor(Rc<RefCell<u32>>);
+        impl Actor for NoopActor {
+            type Msg = u32;
+            type Error = Infallible;
+            async fn handle(&mut self, v: u32, _: &mut ActorContext<Self>) -> Result<(), Infallible> {
+                *self.0.borrow_mut() += v;
+                Ok(())
+            }
+        }
+        let sum = Rc::new(RefCell::new(0u32));
+        let sum_c = Rc::clone(&sum);
+        let aid = id_gen.next_id();
+        let (tx, rx) = local_mailbox::<u32>(aid, MailboxConfig::bounded(8));
+        tx.try_send(3).unwrap();
+        tx.try_send(4).unwrap();
+        rx.mark_draining();
+        let sig_tx = Rc::new(move |s| {
+            let _ = tx.send_system(s);
+        });
+        let cfg = ActorConfig {
+            idle_timeout,
+            ..ActorConfig::default()
+        };
+        let reason = rt.block_on(run_actor(
+            aid,
+            move || NoopActor(Rc::clone(&sum_c)),
+            rx,
+            sig_tx,
+            None,
+            cfg,
+            rt.clone(),
+            NoCatchBoundary,
+            RunnerHooks::default(),
+        ));
+        assert_eq!(reason, ExitReason::Normal);
+        assert_eq!(*sum.borrow(), 7);
+    }
+
+    // 3. Abnormal future drop preserves exact cleanup order: lazy timers/children/links BEFORE on_exit.
+    {
+        let events = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+        let ev_link = Rc::clone(&events);
+        let ev_exit = Rc::clone(&events);
+
+        struct LinkedActor {
+            events: Rc<RefCell<Vec<&'static str>>>,
+        }
+        impl Actor for LinkedActor {
+            type Msg = ();
+            type Error = Infallible;
+            async fn on_start(&mut self, ctx: &mut ActorContext<Self>) -> Result<(), Infallible> {
+                let ev = Rc::clone(&self.events);
+                ctx.register_peer_link(
+                    Box::new(move |_| ev.borrow_mut().push("link_notified")),
+                    Box::new(|| {}),
+                );
+                Ok(())
+            }
+            async fn handle(&mut self, _: (), _: &mut ActorContext<Self>) -> Result<(), Infallible> {
+                Ok(())
+            }
+        }
+
+        let aid = id_gen.next_id();
+        let (tx, rx) = local_mailbox::<()>(aid, MailboxConfig::bounded(4));
+        let sig_tx = Rc::new(move |s| {
+            let _ = tx.send_system(s);
+        });
+        let hooks = RunnerHooks {
+            on_exit: Some(Box::new(move |_| {
+                ev_exit.borrow_mut().push("on_exit");
+            })),
+            ..RunnerHooks::default()
+        };
+        let mut fut = Box::pin(run_actor(
+            aid,
+            move || LinkedActor {
+                events: Rc::clone(&ev_link),
+            },
+            rx,
+            sig_tx,
+            None,
+            ActorConfig::default(),
+            rt.clone(),
+            NoCatchBoundary,
+            hooks,
+        ));
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        assert!(fut.as_mut().poll(&mut cx).is_pending());
+        drop(fut);
+        assert_eq!(*events.borrow(), vec!["link_notified", "on_exit"]);
+    }
+
+    // 4. Defensive trace guard restore even if user code leaks an inner TraceScopeGuard via mem::forget.
+    #[cfg(feature = "std")]
+    {
+        use actor_core::{TraceContext, current_trace_context, enter_trace_context};
+        assert!(current_trace_context().is_none());
+        {
+            let _outer = enter_trace_context(None);
+            let tc = TraceContext::new_root(99, 100);
+            core::mem::forget(enter_trace_context(Some(tc)));
+            assert_eq!(current_trace_context(), Some(tc));
+        }
+        assert!(
+            current_trace_context().is_none(),
+            "outer TraceScopeGuard must restore None even if an inner guard was forgotten"
+        );
+    }
+}

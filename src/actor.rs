@@ -4,7 +4,7 @@
 use alloc::{boxed::Box, collections::BTreeMap, rc::Rc, string::String, sync::Arc, vec::Vec};
 use core::{
     any::{Any, TypeId},
-    cell::RefCell,
+    cell::{OnceCell, RefCell},
     fmt,
     future::{Future, poll_fn},
     pin::pin,
@@ -306,12 +306,37 @@ pub struct ActorContext<A: Actor> {
     boundary: Rc<dyn PollBoundary>,
     passivate_hook: Option<Rc<dyn Fn()>>,
     services: ShardServices,
-    timers: Rc<RefCell<TimerRegistry>>,
-    children: Rc<RefCell<ChildRegistry>>,
-    links: Rc<RefCell<LinkRegistry>>,
+    timers: OnceCell<Rc<RefCell<TimerRegistry>>>,
+    children: OnceCell<Rc<RefCell<ChildRegistry>>>,
+    links: OnceCell<Rc<RefCell<LinkRegistry>>>,
     trap_exit: bool,
+    cleanup_on_drop: bool,
     trace_context: Option<TraceContext>,
     span_seq: u64,
+}
+
+impl<A: Actor> Drop for ActorContext<A> {
+    fn drop(&mut self) {
+        if !self.cleanup_on_drop {
+            return;
+        }
+        if let Some(timers) = self.timers.take() {
+            cancel_all_timers(&timers);
+        }
+        if let Some(children) = self.children.take() {
+            children.borrow().kill_all();
+        }
+        if let Some(links) = self.links.take() {
+            fire_links_and_clear(
+                &links,
+                DownEvent {
+                    actor_id: self.id,
+                    incarnation: self.incarnation,
+                    reason: ExitReason::Killed,
+                },
+            );
+        }
+    }
 }
 
 impl<A: Actor> fmt::Debug for ActorContext<A> {
@@ -320,10 +345,10 @@ impl<A: Actor> fmt::Debug for ActorContext<A> {
             .field("id", &self.id)
             .field("incarnation", &self.incarnation)
             .field("stash_len", &self.stash.len())
-            .field("children", &self.children.borrow().len())
-            .field("links", &self.links.borrow().len())
+            .field("children", &self.child_count())
+            .field("links", &self.link_count())
             .field("trap_exit", &self.trap_exit)
-            .field("active_timers", &self.timers.borrow().active_count())
+            .field("active_timers", &self.active_timer_count())
             .finish()
     }
 }
@@ -358,13 +383,37 @@ impl<A: Actor> ActorContext<A> {
             boundary,
             passivate_hook,
             services,
-            timers: Rc::new(RefCell::new(TimerRegistry::default())),
-            children: Rc::new(RefCell::new(ChildRegistry::default())),
-            links: Rc::new(RefCell::new(LinkRegistry::default())),
+            timers: OnceCell::new(),
+            children: OnceCell::new(),
+            links: OnceCell::new(),
             trap_exit: false,
+            cleanup_on_drop: true,
             trace_context: None,
             span_seq: 0,
         }
+    }
+
+    #[inline]
+    pub(crate) fn disarm_drop_cleanup(&mut self) {
+        self.cleanup_on_drop = false;
+    }
+
+    #[inline]
+    fn timers_cell(&self) -> &Rc<RefCell<TimerRegistry>> {
+        self.timers
+            .get_or_init(|| Rc::new(RefCell::new(TimerRegistry::default())))
+    }
+
+    #[inline]
+    fn children_cell(&self) -> &Rc<RefCell<ChildRegistry>> {
+        self.children
+            .get_or_init(|| Rc::new(RefCell::new(ChildRegistry::default())))
+    }
+
+    #[inline]
+    fn links_cell(&self) -> &Rc<RefCell<LinkRegistry>> {
+        self.links
+            .get_or_init(|| Rc::new(RefCell::new(LinkRegistry::default())))
     }
 
     /// Returns the W3C [`TraceContext`] attached to the message currently being handled, if any.
@@ -570,7 +619,7 @@ impl<A: Actor> ActorContext<A> {
     where
         F: Future<Output = ()> + 'static,
     {
-        spawn_linked_on(&self.runtime, &self.timers, future)
+        spawn_linked_on(&self.runtime, self.timers_cell(), future)
     }
 
     /// Runs `future` concurrently on this actor's shard and pipes its mapped result
@@ -586,7 +635,7 @@ impl<A: Actor> ActorContext<A> {
         pipe_to_self_opt_on(
             &self.runtime,
             &self.self_msg_tx,
-            &self.timers,
+            self.timers_cell(),
             None,
             self.trace_context,
             future,
@@ -604,7 +653,7 @@ impl<A: Actor> ActorContext<A> {
         pipe_to_self_opt_on(
             &self.runtime,
             &self.self_msg_tx,
-            &self.timers,
+            self.timers_cell(),
             None,
             self.trace_context,
             future,
@@ -628,7 +677,7 @@ impl<A: Actor> ActorContext<A> {
         pipe_to_self_opt_on(
             &self.runtime,
             &self.self_msg_tx,
-            &self.timers,
+            self.timers_cell(),
             Some(key.into()),
             self.trace_context,
             future,
@@ -652,7 +701,7 @@ impl<A: Actor> ActorContext<A> {
         pipe_to_self_opt_on(
             &self.runtime,
             &self.self_msg_tx,
-            &self.timers,
+            self.timers_cell(),
             Some(key.into()),
             self.trace_context,
             future,
@@ -665,7 +714,14 @@ impl<A: Actor> ActorContext<A> {
     /// Automatically cancelled if this actor stops or restarts before `delay` elapses,
     /// waking the timer task immediately so shutdown gates never stall.
     pub fn schedule_once(&mut self, delay: Duration, msg: A::Msg) -> TimerHandle {
-        schedule_once_on(&self.runtime, &self.self_msg_tx, &self.timers, None, delay, msg)
+        schedule_once_on(
+            &self.runtime,
+            &self.self_msg_tx,
+            self.timers_cell(),
+            None,
+            delay,
+            msg,
+        )
     }
 
     /// Schedules a single delayed self-message under `key`, automatically cancelling
@@ -679,7 +735,7 @@ impl<A: Actor> ActorContext<A> {
         schedule_once_on(
             &self.runtime,
             &self.self_msg_tx,
-            &self.timers,
+            self.timers_cell(),
             Some(key.into()),
             delay,
             msg,
@@ -698,7 +754,7 @@ impl<A: Actor> ActorContext<A> {
         schedule_interval_on(
             &self.runtime,
             &self.self_msg_tx,
-            &self.timers,
+            self.timers_cell(),
             None,
             interval,
             make_msg,
@@ -719,7 +775,7 @@ impl<A: Actor> ActorContext<A> {
         schedule_interval_on(
             &self.runtime,
             &self.self_msg_tx,
-            &self.timers,
+            self.timers_cell(),
             Some(key.into()),
             interval,
             make_msg,
@@ -737,7 +793,7 @@ impl<A: Actor> ActorContext<A> {
         schedule_signal_timer_on(
             &self.runtime,
             &self.signal_tx,
-            &self.timers,
+            self.timers_cell(),
             Some(key.into()),
             delay,
             token,
@@ -747,19 +803,26 @@ impl<A: Actor> ActorContext<A> {
     /// Cancels the keyed timer or keyed piped task registered under `key`, returning
     /// `true` if an active entry was found and cancelled.
     pub fn cancel_timer_key(&mut self, key: &str) -> bool {
-        cancel_timer_key_on(&self.timers, key)
+        match self.timers.get() {
+            Some(timers) => cancel_timer_key_on(timers, key),
+            None => false,
+        }
     }
 
     /// Returns `true` if a keyed timer or keyed piped task under `key` is currently active.
     #[inline]
     pub fn is_timer_key_active(&self, key: &str) -> bool {
-        self.timers.borrow().is_key_active(key)
+        self.timers
+            .get()
+            .is_some_and(|t| t.borrow().is_key_active(key))
     }
 
     /// Returns the number of currently active (non-cancelled, non-finished) timers.
     #[inline]
     pub fn active_timer_count(&self) -> usize {
-        self.timers.borrow().active_count()
+        self.timers
+            .get()
+            .map_or(0, |t| t.borrow().active_count())
     }
 
     /// Spawns a child actor owned by this actor with default [`ActorConfig`].
@@ -835,11 +898,12 @@ impl<A: Actor> ActorContext<A> {
         F: FnMut() -> C + 'static,
         Rx: MailboxReceiver<C::Msg> + 'static,
     {
-        self.children
+        let children = self.children_cell();
+        children
             .borrow_mut()
             .insert(child_id, ChildControl { drain_stop, kill });
 
-        let parent_children = Rc::clone(&self.children);
+        let parent_children = Rc::clone(children);
         let on_exit = Box::new(move |_reason: ExitReason| {
             let wakers = parent_children.borrow_mut().remove(&child_id);
             for waker in wakers {
@@ -876,13 +940,15 @@ impl<A: Actor> ActorContext<A> {
     /// Returns the number of currently live child actors spawned by this actor.
     #[inline]
     pub fn child_count(&self) -> usize {
-        self.children.borrow().len()
+        self.children.get().map_or(0, |c| c.borrow().len())
     }
 
     /// Returns the [`ActorId`]s of all currently live child actors spawned by this actor.
     #[inline]
     pub fn child_ids(&self) -> Vec<ActorId> {
-        self.children.borrow().ids()
+        self.children
+            .get()
+            .map_or_else(Vec::new, |c| c.borrow().ids())
     }
 
     /// Monitors `target`, delivering [`Signal::Down`] to this actor's [`Actor::on_signal`]
@@ -927,14 +993,14 @@ impl<A: Actor> ActorContext<A> {
         notify_peer: Box<dyn FnOnce(DownEvent)>,
         unwatch_peer: Box<dyn FnOnce()>,
     ) -> LinkHandle {
-        self.links
+        self.links_cell()
             .borrow_mut()
             .insert(notify_peer, unwatch_peer)
     }
 
     /// Removes a previously established bidirectional link cleanly.
     pub fn unlink(&mut self, handle: LinkHandle) -> bool {
-        let removed = self.links.borrow_mut().remove(handle);
+        let removed = self.links.get().and_then(|l| l.borrow_mut().remove(handle));
         if let Some(entry) = removed {
             (entry.unwatch_peer)();
             true
@@ -946,47 +1012,50 @@ impl<A: Actor> ActorContext<A> {
     /// Returns the number of active bidirectional links held by this actor.
     #[inline]
     pub fn link_count(&self) -> usize {
-        self.links.borrow().len()
+        self.links.get().map_or(0, |l| l.borrow().len())
     }
 
     pub(crate) fn timers_handle(&self) -> Rc<RefCell<TimerRegistry>> {
-        Rc::clone(&self.timers)
-    }
-
-    pub(crate) fn children_handle(&self) -> Rc<RefCell<ChildRegistry>> {
-        Rc::clone(&self.children)
-    }
-
-    pub(crate) fn links_handle(&self) -> Rc<RefCell<LinkRegistry>> {
-        Rc::clone(&self.links)
+        Rc::clone(self.timers_cell())
     }
 
     pub(crate) fn notify_links_and_clear(&self, reason: ExitReason) {
-        fire_links_and_clear(
-            &self.links,
-            DownEvent {
-                actor_id: self.id,
-                incarnation: self.incarnation,
-                reason,
-            },
-        );
+        if let Some(links) = self.links.get() {
+            fire_links_and_clear(
+                links,
+                DownEvent {
+                    actor_id: self.id,
+                    incarnation: self.incarnation,
+                    reason,
+                },
+            );
+        }
     }
 
     pub(crate) fn cancel_all_timers(&self) {
-        cancel_all_timers(&self.timers);
+        if let Some(timers) = self.timers.get() {
+            cancel_all_timers(timers);
+        }
     }
 
     pub(crate) fn drain_stop_all_children(&self) {
-        self.children.borrow().drain_stop_all();
+        if let Some(children) = self.children.get() {
+            children.borrow().drain_stop_all();
+        }
     }
 
     pub(crate) fn kill_all_children(&self) {
-        self.children.borrow().kill_all();
+        if let Some(children) = self.children.get() {
+            children.borrow().kill_all();
+        }
     }
 
     pub(crate) async fn wait_all_children_stopped(&self) {
+        let Some(children) = self.children.get() else {
+            return;
+        };
         poll_fn(|cx| {
-            let mut reg = self.children.borrow_mut();
+            let mut reg = children.borrow_mut();
             if reg.len() == 0 {
                 Poll::Ready(())
             } else {

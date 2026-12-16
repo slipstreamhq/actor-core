@@ -4,16 +4,13 @@
 use alloc::{boxed::Box, format, rc::Rc, string::String};
 use core::{
     future::{Future, poll_fn},
-    pin::pin,
-    task::Poll,
+    pin::{Pin, pin},
+    task::{Context, Poll},
     time::Duration,
 };
 
 use crate::{
-    actor::{
-        Actor, ActorContext, ChildRegistry, LinkRegistry, ShardServices, Signal, SignalSender,
-        StopRequest, fire_links_and_clear,
-    },
+    actor::{Actor, ActorContext, ShardServices, Signal, SignalSender, StopRequest},
     error::ExitReason,
     id::{ActorId, ActorIdGenerator, Incarnation},
     mailbox::{DownEvent, MailboxItem, MailboxReceiver, SystemSignal},
@@ -22,7 +19,6 @@ use crate::{
     runtime::{ActorRuntime, RuntimeHandle},
     supervision::{ActorConfig, RestartTracker, SupervisionStrategy},
     supervisor::{ChildControlRx, ChildDirective, ChildExitReporter},
-    timer::{TimerRegistry, cancel_all_timers},
     trace::TraceContext,
 };
 
@@ -39,6 +35,26 @@ pub trait PollBoundary: 'static {
     /// Invokes `f` inside this panic boundary, returning `Err(message)` if a panic was caught.
     fn catch(&self, f: &mut dyn FnMut()) -> Result<(), String>;
 
+    /// Polls `future` once inside this panic boundary, returning `Err(message)` if a panic was caught.
+    #[inline]
+    fn poll_once<F: Future>(
+        &self,
+        future: Pin<&mut F>,
+        cx: &mut Context<'_>,
+    ) -> Result<Poll<F::Output>, String>
+    where
+        Self: Sized,
+    {
+        let mut fut = Some(future);
+        let mut poll_res = Poll::Pending;
+        self.catch(&mut || {
+            if let Some(f) = fut.take() {
+                poll_res = f.poll(cx);
+            }
+        })?;
+        Ok(poll_res)
+    }
+
     /// Executes `future`, returning `Ok(output)` on normal completion or
     /// `Err(message)` if a panic was caught and isolated.
     fn run<F: Future>(&self, future: F) -> impl Future<Output = Result<F::Output, String>>
@@ -47,20 +63,10 @@ pub trait PollBoundary: 'static {
     {
         async move {
             let mut fut = pin!(future);
-            let mut output: Option<F::Output> = None;
-            poll_fn(|cx| {
-                let mut ready = false;
-                let res = self.catch(&mut || {
-                    if let Poll::Ready(val) = fut.as_mut().poll(cx) {
-                        output = Some(val);
-                        ready = true;
-                    }
-                });
-                match res {
-                    Ok(()) if ready => Poll::Ready(Ok(output.take().expect("output populated"))),
-                    Ok(()) => Poll::Pending,
-                    Err(msg) => Poll::Ready(Err(msg)),
-                }
+            poll_fn(|cx| match self.poll_once(fut.as_mut(), cx) {
+                Ok(Poll::Ready(val)) => Poll::Ready(Ok(val)),
+                Ok(Poll::Pending) => Poll::Pending,
+                Err(msg) => Poll::Ready(Err(msg)),
             })
             .await
         }
@@ -83,6 +89,15 @@ impl PollBoundary for NoCatchBoundary {
     fn catch(&self, f: &mut dyn FnMut()) -> Result<(), String> {
         f();
         Ok(())
+    }
+
+    #[inline]
+    fn poll_once<F: Future>(
+        &self,
+        future: Pin<&mut F>,
+        cx: &mut Context<'_>,
+    ) -> Result<Poll<F::Output>, String> {
+        Ok(future.poll(cx))
     }
 
     #[inline]
@@ -115,39 +130,22 @@ impl core::fmt::Debug for RunnerHooks {
     }
 }
 
-/// Drop guard guaranteeing `on_exit`, timer cancellation, and child cleanup run
-/// even if the actor task is externally cancelled.
+/// Drop guard guaranteeing `on_exit` runs even if the actor task is externally cancelled.
+///
+/// Always declared BEFORE `ActorContext` so `ActorContext::drop` cancels timers, kills
+/// children, and notifies links first, and `ExitGuard::drop` fires `on_exit` last.
 struct ExitGuard {
-    actor_id: ActorId,
     hook: Option<Box<dyn FnOnce(ExitReason)>>,
-    timers: Option<Rc<core::cell::RefCell<TimerRegistry>>>,
-    children: Option<Rc<core::cell::RefCell<ChildRegistry>>>,
-    links: Option<Rc<core::cell::RefCell<LinkRegistry>>>,
 }
 
 impl ExitGuard {
-    fn new(
-        actor_id: ActorId,
-        hook: Option<Box<dyn FnOnce(ExitReason)>>,
-        timers: Rc<core::cell::RefCell<TimerRegistry>>,
-        children: Rc<core::cell::RefCell<ChildRegistry>>,
-        links: Rc<core::cell::RefCell<LinkRegistry>>,
-    ) -> Self {
-        Self {
-            actor_id,
-            hook,
-            timers: Some(timers),
-            children: Some(children),
-            links: Some(links),
-        }
+    #[inline]
+    fn new(hook: Option<Box<dyn FnOnce(ExitReason)>>) -> Self {
+        Self { hook }
     }
 
+    #[inline]
     fn finish(mut self, reason: ExitReason) {
-        if let Some(timers) = self.timers.take() {
-            cancel_all_timers(&timers);
-        }
-        self.children = None;
-        self.links = None;
         if let Some(hook) = self.hook.take() {
             hook(reason);
         }
@@ -156,22 +154,6 @@ impl ExitGuard {
 
 impl Drop for ExitGuard {
     fn drop(&mut self) {
-        if let Some(timers) = self.timers.take() {
-            cancel_all_timers(&timers);
-        }
-        if let Some(children) = self.children.take() {
-            children.borrow().kill_all();
-        }
-        if let Some(links) = self.links.take() {
-            fire_links_and_clear(
-                &links,
-                DownEvent {
-                    actor_id: self.actor_id,
-                    incarnation: Incarnation::INITIAL,
-                    reason: ExitReason::Killed,
-                },
-            );
-        }
         if let Some(hook) = self.hook.take() {
             hook(ExitReason::Killed);
         }
@@ -188,16 +170,18 @@ where
     B: PollBoundary,
     F: Future,
 {
-    let mut fut = pin!(boundary.run(future));
+    let mut fut = pin!(future);
     let mut kill = pin!(rx.wait_for_kill());
-    poll_fn(|cx| {
-        if let Poll::Ready(res) = fut.as_mut().poll(cx) {
-            return Poll::Ready(Some(res));
+    poll_fn(|cx| match boundary.poll_once(fut.as_mut(), cx) {
+        Ok(Poll::Ready(res)) => Poll::Ready(Some(Ok(res))),
+        Err(panic_msg) => Poll::Ready(Some(Err(panic_msg))),
+        Ok(Poll::Pending) => {
+            if kill.as_mut().poll(cx).is_ready() {
+                Poll::Ready(None)
+            } else {
+                Poll::Pending
+            }
         }
-        if kill.as_mut().poll(cx).is_ready() {
-            return Poll::Ready(None);
-        }
-        Poll::Pending
     })
     .await
 }
@@ -341,7 +325,7 @@ where
 #[allow(clippy::too_many_arguments)]
 pub async fn run_actor<A, F, Rx, R, B>(
     actor_id: ActorId,
-    mut factory: F,
+    factory: F,
     rx: Rx,
     signal_tx: SignalSender,
     self_local: Option<LocalRef<A::Msg>>,
@@ -357,22 +341,64 @@ where
     R: ActorRuntime,
     B: PollBoundary + Clone,
 {
+    let id_gen = hooks
+        .id_gen
+        .clone()
+        .unwrap_or_else(|| Rc::new(ActorIdGenerator::new(actor_id.node(), actor_id.shard())));
+    let runtime_handle = RuntimeHandle::new(runtime.clone(), id_gen);
+    let dyn_boundary: Rc<dyn PollBoundary> = Rc::new(boundary.clone());
+    run_actor_with_handles(
+        actor_id,
+        factory,
+        rx,
+        signal_tx,
+        self_local,
+        config,
+        runtime,
+        boundary,
+        runtime_handle,
+        dyn_boundary,
+        hooks,
+    )
+    .await
+}
+
+/// Internal entry point sharing pre-built `RuntimeHandle` and `Rc<dyn PollBoundary>`
+/// across entities in a [`crate::LocalShardRegion`] to avoid per-entity heap allocations.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_actor_with_handles<A, F, Rx, R, B>(
+    actor_id: ActorId,
+    mut factory: F,
+    rx: Rx,
+    signal_tx: SignalSender,
+    self_local: Option<LocalRef<A::Msg>>,
+    config: ActorConfig,
+    runtime: R,
+    boundary: B,
+    runtime_handle: RuntimeHandle,
+    dyn_boundary: Rc<dyn PollBoundary>,
+    hooks: RunnerHooks,
+) -> ExitReason
+where
+    A: Actor,
+    F: FnMut() -> A + 'static,
+    Rx: MailboxReceiver<A::Msg>,
+    R: ActorRuntime,
+    B: PollBoundary + Clone,
+{
     let mut incarnation = Incarnation::INITIAL;
     let mut restart_tracker = match config.supervision {
         SupervisionStrategy::Stop => None,
         SupervisionStrategy::Restart(policy) => Some(RestartTracker::new(policy)),
     };
 
-    let id_gen = hooks
-        .id_gen
-        .unwrap_or_else(|| Rc::new(ActorIdGenerator::new(actor_id.node(), actor_id.shard())));
-    let runtime_handle = RuntimeHandle::new(runtime.clone(), id_gen);
-    let dyn_boundary: Rc<dyn PollBoundary> = Rc::new(boundary.clone());
     let self_msg_tx = rx.self_sender();
     let send_signal_tx = rx.send_signal_sender();
     let self_any_ref = rx.self_any_ref();
 
     let services = hooks.services.unwrap_or_default();
+    // Declare ExitGuard BEFORE ctx so abnormal drops clean up ctx's timers/children/links first.
+    let exit_guard = ExitGuard::new(hooks.on_exit);
     let mut ctx = ActorContext::<A>::new(
         actor_id,
         incarnation,
@@ -386,14 +412,6 @@ where
         dyn_boundary,
         hooks.on_passivate.clone(),
         services,
-    );
-
-    let exit_guard = ExitGuard::new(
-        actor_id,
-        hooks.on_exit,
-        ctx.timers_handle(),
-        ctx.children_handle(),
-        ctx.links_handle(),
     );
 
     let batch_size = config.mailbox.effective_batch_size();
@@ -513,6 +531,8 @@ where
         }
     };
 
+    ctx.cancel_all_timers();
+    ctx.disarm_drop_cleanup();
     rx.close(incarnation, final_reason.clone());
     exit_guard.finish(final_reason.clone());
     final_reason
@@ -558,6 +578,8 @@ where
     let self_any_ref = rx.self_any_ref();
 
     let services = hooks.services.unwrap_or_default();
+    // Declare ExitGuard BEFORE ctx so abnormal drops clean up ctx's timers/children/links first.
+    let exit_guard = ExitGuard::new(hooks.on_exit);
     let mut ctx = ActorContext::<A>::new(
         actor_id,
         incarnation,
@@ -571,14 +593,6 @@ where
         dyn_boundary,
         hooks.on_passivate.clone(),
         services,
-    );
-
-    let exit_guard = ExitGuard::new(
-        actor_id,
-        hooks.on_exit,
-        ctx.timers_handle(),
-        ctx.children_handle(),
-        ctx.links_handle(),
     );
 
     let batch_size = config.mailbox.effective_batch_size();
@@ -605,6 +619,8 @@ where
 
         match directive {
             ChildDirective::Terminate { reason, ack, .. } => {
+                ctx.cancel_all_timers();
+                ctx.disarm_drop_cleanup();
                 rx.close(incarnation, reason.clone());
                 let _ = ack.send(());
                 exit_guard.finish(reason.clone());
@@ -822,6 +838,8 @@ where
                         drop(actor_opt.take());
                         drop(ctx.stash_mut().drain_all());
                         ctx.notify_links_and_clear(term_reason.clone());
+                        ctx.cancel_all_timers();
+                        ctx.disarm_drop_cleanup();
                         rx.close(incarnation, term_reason.clone());
                         let _ = ack.send(());
                         exit_guard.finish(term_reason.clone());
@@ -843,6 +861,8 @@ where
         }
     };
 
+    ctx.cancel_all_timers();
+    ctx.disarm_drop_cleanup();
     rx.close(incarnation, final_reason.clone());
     exit_guard.finish(final_reason.clone());
     final_reason
@@ -865,20 +885,21 @@ where
     B: PollBoundary + Clone,
     F: Future,
 {
-    let mut fut = pin!(boundary.run(future));
+    let mut fut = pin!(future);
     let mut kill = pin!(rx.wait_for_kill());
     let mut force = pin!(ctrl_rx.wait_force_interrupt());
-    poll_fn(|cx| {
-        if let Poll::Ready(res) = fut.as_mut().poll(cx) {
-            return Poll::Ready(SupervisedFutureOutcome::Completed(res));
+    poll_fn(|cx| match boundary.poll_once(fut.as_mut(), cx) {
+        Ok(Poll::Ready(res)) => Poll::Ready(SupervisedFutureOutcome::Completed(Ok(res))),
+        Err(panic_msg) => Poll::Ready(SupervisedFutureOutcome::Completed(Err(panic_msg))),
+        Ok(Poll::Pending) => {
+            if kill.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(SupervisedFutureOutcome::Killed);
+            }
+            if force.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(SupervisedFutureOutcome::ForceSuspended);
+            }
+            Poll::Pending
         }
-        if kill.as_mut().poll(cx).is_ready() {
-            return Poll::Ready(SupervisedFutureOutcome::Killed);
-        }
-        if force.as_mut().poll(cx).is_ready() {
-            return Poll::Ready(SupervisedFutureOutcome::ForceSuspended);
-        }
-        Poll::Pending
     })
     .await
 }
@@ -917,60 +938,78 @@ where
             return SupervisedLoopExit::SupervisorGone;
         }
 
-        if let Some(action) =
-            drain_system_signals(actor, ctx, rx, boundary, &mut drain_exit_reason).await
-        {
-            return SupervisedLoopExit::Action(action);
-        }
-
         let mut processed = 0usize;
+        let mut msg_trace: Option<TraceContext> = None;
         while processed < batch_size {
             if let Some(dir) = ctrl_rx.try_recv() {
                 return SupervisedLoopExit::Directive(dir);
             }
-            if let Some(action) =
-                drain_system_signals(actor, ctx, rx, boundary, &mut drain_exit_reason).await
-            {
-                return SupervisedLoopExit::Action(action);
-            }
 
-            let next_msg = if let Some((replayed, trace)) = ctx.stash_mut().pop_replay_traced() {
-                Some((replayed, trace))
+            let next_msg = if ctx.stash_mut().replay_len() > 0 {
+                if let Some(sig) = rx.try_recv_system() {
+                    if let Some(action) = Box::pin(handle_control_event(
+                        actor,
+                        ctx,
+                        rx,
+                        boundary,
+                        sig.into(),
+                        &mut drain_exit_reason,
+                    ))
+                    .await
+                    {
+                        return SupervisedLoopExit::Action(action);
+                    }
+                    continue;
+                }
+                if let Some((replayed, tr)) = ctx.stash_mut().pop_replay_traced() {
+                    if tr.is_some() {
+                        msg_trace = tr;
+                    }
+                    Some(replayed)
+                } else {
+                    None
+                }
             } else {
-                match rx.try_recv_traced() {
-                    Some((MailboxItem::System(sig), _)) => {
-                        if let Some(action) = handle_control_event(
+                match rx.try_recv_into(&mut msg_trace) {
+                    Ok(Some(msg)) => Some(msg),
+                    Ok(None) => None,
+                    Err(sig) => {
+                        if let Some(action) = Box::pin(handle_control_event(
                             actor,
                             ctx,
                             rx,
                             boundary,
-                            sig.into(),
+                            (*sig).into(),
                             &mut drain_exit_reason,
-                        )
+                        ))
                         .await
                         {
                             return SupervisedLoopExit::Action(action);
                         }
                         continue;
                     }
-                    Some((MailboxItem::User(msg), trace)) => Some((msg, trace)),
-                    None => None,
                 }
             };
 
-            let Some((msg, msg_trace)) = next_msg else {
+            let Some(msg) = next_msg else {
                 if let Some(reason) = drain_exit_reason.take() {
                     return SupervisedLoopExit::Action(StepAction::Stop(reason));
                 }
-                if rx.is_draining() {
+                if idle_timeout.is_some() && rx.is_draining() {
                     return SupervisedLoopExit::Action(StepAction::Stop(ExitReason::Normal));
                 }
                 break;
             };
 
-            match dispatch_supervised_msg(actor, ctx, rx, ctrl_rx, boundary, msg, msg_trace).await {
-                SupervisedMsgOutcome::Continue => {}
-                SupervisedMsgOutcome::Exit(exit) => return exit,
+            let trace = if msg_trace.is_some() {
+                msg_trace.take()
+            } else {
+                None
+            };
+            if let Some(exit) =
+                dispatch_supervised_msg(actor, ctx, rx, ctrl_rx, boundary, msg, trace).await
+            {
+                return *exit;
             }
             processed += 1;
 
@@ -988,7 +1027,7 @@ where
             continue;
         }
 
-        let draining = drain_exit_reason.is_some() || rx.is_draining();
+        let draining = drain_exit_reason.is_some();
         let event = {
             let mut recv_fut = pin!(recv_with_optional_idle(rx, runtime, idle_timeout, draining));
             let mut dir_fut = pin!(ctrl_rx.wait_directive());
@@ -1016,25 +1055,24 @@ where
 
         match event {
             NextEvent::Item(MailboxItem::System(sig), _) => {
-                if let Some(action) = handle_control_event(
+                if let Some(action) = Box::pin(handle_control_event(
                     actor,
                     ctx,
                     rx,
                     boundary,
                     sig.into(),
                     &mut drain_exit_reason,
-                )
+                ))
                 .await
                 {
                     return SupervisedLoopExit::Action(action);
                 }
             }
             NextEvent::Item(MailboxItem::User(msg), msg_trace) => {
-                match dispatch_supervised_msg(actor, ctx, rx, ctrl_rx, boundary, msg, msg_trace)
-                    .await
+                if let Some(exit) =
+                    dispatch_supervised_msg(actor, ctx, rx, ctrl_rx, boundary, msg, msg_trace).await
                 {
-                    SupervisedMsgOutcome::Continue => {}
-                    SupervisedMsgOutcome::Exit(exit) => return exit,
+                    return *exit;
                 }
                 if runtime.need_preempt() || batch_size <= 1 {
                     runtime.yield_if_needed().await;
@@ -1057,11 +1095,7 @@ where
     }
 }
 
-enum SupervisedMsgOutcome {
-    Continue,
-    Exit(SupervisedLoopExit),
-}
-
+#[inline]
 async fn dispatch_supervised_msg<A, Rx, B>(
     actor: &mut A,
     ctx: &mut ActorContext<A>,
@@ -1070,62 +1104,76 @@ async fn dispatch_supervised_msg<A, Rx, B>(
     boundary: &B,
     msg: A::Msg,
     msg_trace: Option<TraceContext>,
-) -> SupervisedMsgOutcome
+) -> Option<Box<SupervisedLoopExit>>
 where
     A: Actor,
     Rx: MailboxReceiver<A::Msg>,
     B: PollBoundary + Clone,
 {
-    ctx.set_trace_context(msg_trace);
-    #[cfg(feature = "std")]
-    let outcome = run_supervised_future(
-        rx,
-        ctrl_rx,
-        boundary,
-        crate::trace::with_trace_context(msg_trace, actor.handle(msg, ctx)),
-    )
-    .await;
-    #[cfg(not(feature = "std"))]
-    let outcome = run_supervised_future(rx, ctrl_rx, boundary, actor.handle(msg, ctx)).await;
-    ctx.set_trace_context(None);
+    if msg_trace.is_some() {
+        ctx.set_trace_context(msg_trace);
+    }
+    let outcome = {
+        let mut fut = pin!(actor.handle(msg, ctx));
+        let mut kill = pin!(rx.wait_for_kill());
+        let mut force = pin!(ctrl_rx.wait_force_interrupt());
+        poll_fn(|cx| {
+            let polled = {
+                #[cfg(feature = "std")]
+                let _trace_guard = crate::trace::enter_trace_context(msg_trace);
+                boundary.poll_once(fut.as_mut(), cx)
+            };
+            match polled {
+                Ok(Poll::Ready(res)) => Poll::Ready(SupervisedFutureOutcome::Completed(Ok(res))),
+                Err(panic_msg) => Poll::Ready(SupervisedFutureOutcome::Completed(Err(panic_msg))),
+                Ok(Poll::Pending) => {
+                    if kill.as_mut().poll(cx).is_ready() {
+                        return Poll::Ready(SupervisedFutureOutcome::Killed);
+                    }
+                    if force.as_mut().poll(cx).is_ready() {
+                        return Poll::Ready(SupervisedFutureOutcome::ForceSuspended);
+                    }
+                    Poll::Pending
+                }
+            }
+        })
+        .await
+    };
+    if msg_trace.is_some() || ctx.trace_context().is_some() {
+        ctx.set_trace_context(None);
+    }
 
     match outcome {
-        SupervisedFutureOutcome::Killed => {
-            SupervisedMsgOutcome::Exit(SupervisedLoopExit::Action(StepAction::Stop(
-                ExitReason::Killed,
-            )))
-        }
+        SupervisedFutureOutcome::Completed(Ok(Ok(()))) => match ctx.stop_request() {
+            StopRequest::None => None,
+            StopRequest::Stop => Some(Box::new(SupervisedLoopExit::Action(StepAction::Stop(
+                ExitReason::Normal,
+            )))),
+            StopRequest::Passivate => Some(Box::new(SupervisedLoopExit::Action(StepAction::Stop(
+                ExitReason::Passivated,
+            )))),
+        },
+        SupervisedFutureOutcome::Killed => Some(Box::new(SupervisedLoopExit::Action(
+            StepAction::Stop(ExitReason::Killed),
+        ))),
         SupervisedFutureOutcome::ForceSuspended => {
             if let Some(dir) = ctrl_rx.try_recv() {
-                SupervisedMsgOutcome::Exit(SupervisedLoopExit::Directive(dir))
+                Some(Box::new(SupervisedLoopExit::Directive(dir)))
             } else {
-                SupervisedMsgOutcome::Exit(SupervisedLoopExit::SupervisorGone)
+                Some(Box::new(SupervisedLoopExit::SupervisorGone))
             }
         }
-        SupervisedFutureOutcome::Completed(Ok(Ok(()))) => match ctx.stop_request() {
-            StopRequest::None => SupervisedMsgOutcome::Continue,
-            StopRequest::Stop => {
-                SupervisedMsgOutcome::Exit(SupervisedLoopExit::Action(StepAction::Stop(
-                    ExitReason::Normal,
-                )))
-            }
-            StopRequest::Passivate => {
-                SupervisedMsgOutcome::Exit(SupervisedLoopExit::Action(StepAction::Stop(
-                    ExitReason::Passivated,
-                )))
-            }
-        },
         SupervisedFutureOutcome::Completed(Ok(Err(err))) => {
-            SupervisedMsgOutcome::Exit(SupervisedLoopExit::Action(StepAction::Fail {
+            Some(Box::new(SupervisedLoopExit::Action(StepAction::Fail {
                 reason: ExitReason::Failed(format!("{err}")),
                 panicked: false,
-            }))
+            })))
         }
         SupervisedFutureOutcome::Completed(Err(panic_msg)) => {
-            SupervisedMsgOutcome::Exit(SupervisedLoopExit::Action(StepAction::Fail {
+            Some(Box::new(SupervisedLoopExit::Action(StepAction::Fail {
                 reason: ExitReason::Panicked(panic_msg),
                 panicked: true,
-            }))
+            })))
         }
     }
 }
@@ -1255,69 +1303,72 @@ where
     let mut drain_exit_reason: Option<ExitReason> = None;
 
     loop {
-        if let Some(action) = drain_system_signals(
-            actor,
-            ctx,
-            rx,
-            boundary,
-            &mut drain_exit_reason,
-        )
-        .await
-        {
-            return action;
-        }
-
         let mut processed = 0usize;
+        let mut msg_trace: Option<TraceContext> = None;
         while processed < batch_size {
-            if let Some(action) = drain_system_signals(
-                actor,
-                ctx,
-                rx,
-                boundary,
-                &mut drain_exit_reason,
-            )
-            .await
-            {
-                return action;
-            }
-
-            let next_msg = if let Some((replayed, trace)) = ctx.stash_mut().pop_replay_traced() {
-                Some((replayed, trace))
+            let next_msg = if ctx.stash_mut().replay_len() > 0 {
+                if let Some(sig) = rx.try_recv_system() {
+                    if let Some(action) = Box::pin(handle_control_event(
+                        actor,
+                        ctx,
+                        rx,
+                        boundary,
+                        sig.into(),
+                        &mut drain_exit_reason,
+                    ))
+                    .await
+                    {
+                        return action;
+                    }
+                    continue;
+                }
+                if let Some((replayed, tr)) = ctx.stash_mut().pop_replay_traced() {
+                    if tr.is_some() {
+                        msg_trace = tr;
+                    }
+                    Some(replayed)
+                } else {
+                    None
+                }
             } else {
-                match rx.try_recv_traced() {
-                    Some((MailboxItem::System(sig), _)) => {
-                        if let Some(action) = handle_control_event(
+                match rx.try_recv_into(&mut msg_trace) {
+                    Ok(Some(msg)) => Some(msg),
+                    Ok(None) => None,
+                    Err(sig) => {
+                        if let Some(action) = Box::pin(handle_control_event(
                             actor,
                             ctx,
                             rx,
                             boundary,
-                            sig.into(),
+                            (*sig).into(),
                             &mut drain_exit_reason,
-                        )
+                        ))
                         .await
                         {
                             return action;
                         }
                         continue;
                     }
-                    Some((MailboxItem::User(msg), trace)) => Some((msg, trace)),
-                    None => None,
                 }
             };
 
-            let Some((msg, msg_trace)) = next_msg else {
+            let Some(msg) = next_msg else {
                 if let Some(reason) = drain_exit_reason.take() {
                     return StepAction::Stop(reason);
                 }
-                if rx.is_draining() {
+                if idle_timeout.is_some() && rx.is_draining() {
                     return StepAction::Stop(ExitReason::Normal);
                 }
                 break;
             };
 
-            match dispatch_user_msg(actor, ctx, rx, boundary, msg, msg_trace).await {
-                StepAction::Continue => {}
-                terminal => return terminal,
+            let trace = if msg_trace.is_some() {
+                msg_trace.take()
+            } else {
+                None
+            };
+            if let Some(terminal) = dispatch_user_msg(actor, ctx, rx, boundary, msg, trace).await {
+                return *terminal;
             }
             processed += 1;
 
@@ -1335,26 +1386,27 @@ where
             continue;
         }
 
-        let draining = drain_exit_reason.is_some() || rx.is_draining();
+        let draining = drain_exit_reason.is_some();
         match recv_with_optional_idle(rx, runtime, idle_timeout, draining).await {
             NextEvent::Item(MailboxItem::System(sig), _) => {
-                if let Some(action) = handle_control_event(
+                if let Some(action) = Box::pin(handle_control_event(
                     actor,
                     ctx,
                     rx,
                     boundary,
                     sig.into(),
                     &mut drain_exit_reason,
-                )
+                ))
                 .await
                 {
                     return action;
                 }
             }
             NextEvent::Item(MailboxItem::User(msg), msg_trace) => {
-                match dispatch_user_msg(actor, ctx, rx, boundary, msg, msg_trace).await {
-                    StepAction::Continue => {}
-                    terminal => return terminal,
+                if let Some(terminal) =
+                    dispatch_user_msg(actor, ctx, rx, boundary, msg, msg_trace).await
+                {
+                    return *terminal;
                 }
                 if runtime.need_preempt() || batch_size <= 1 {
                     runtime.yield_if_needed().await;
@@ -1375,28 +1427,7 @@ where
     }
 }
 
-async fn drain_system_signals<A, Rx, B>(
-    actor: &mut A,
-    ctx: &mut ActorContext<A>,
-    rx: &Rx,
-    boundary: &B,
-    drain_exit_reason: &mut Option<ExitReason>,
-) -> Option<StepAction>
-where
-    A: Actor,
-    Rx: MailboxReceiver<A::Msg>,
-    B: PollBoundary,
-{
-    while let Some(sig) = rx.try_recv_system() {
-        if let Some(action) =
-            handle_control_event(actor, ctx, rx, boundary, sig.into(), drain_exit_reason).await
-        {
-            return Some(action);
-        }
-    }
-    None
-}
-
+#[cold]
 async fn handle_control_event<A, Rx, B>(
     actor: &mut A,
     ctx: &mut ActorContext<A>,
@@ -1500,6 +1531,7 @@ where
     }
 }
 
+#[inline]
 async fn dispatch_user_msg<A, Rx, B>(
     actor: &mut A,
     ctx: &mut ActorContext<A>,
@@ -1507,38 +1539,65 @@ async fn dispatch_user_msg<A, Rx, B>(
     boundary: &B,
     msg: A::Msg,
     msg_trace: Option<TraceContext>,
-) -> StepAction
+) -> Option<Box<StepAction>>
 where
     A: Actor,
     Rx: MailboxReceiver<A::Msg>,
     B: PollBoundary,
 {
-    ctx.set_trace_context(msg_trace);
-    #[cfg(feature = "std")]
-    let outcome = run_cancellable_by_kill(
-        rx,
-        boundary,
-        crate::trace::with_trace_context(msg_trace, actor.handle(msg, ctx)),
-    )
-    .await;
-    #[cfg(not(feature = "std"))]
-    let outcome = run_cancellable_by_kill(rx, boundary, actor.handle(msg, ctx)).await;
-    ctx.set_trace_context(None);
+    if msg_trace.is_some() {
+        ctx.set_trace_context(msg_trace);
+    }
+    let outcome = {
+        let mut fut = pin!(actor.handle(msg, ctx));
+        let mut kill_opt = pin!(None);
+        poll_fn(|cx| {
+            let polled = {
+                #[cfg(feature = "std")]
+                let _trace_guard = crate::trace::enter_trace_context(msg_trace);
+                boundary.poll_once(fut.as_mut(), cx)
+            };
+            match polled {
+                Ok(Poll::Ready(res)) => Poll::Ready(Some(Ok(res))),
+                Err(panic_msg) => Poll::Ready(Some(Err(panic_msg))),
+                Ok(Poll::Pending) => {
+                    if kill_opt.as_ref().is_none() {
+                        kill_opt.set(Some(rx.wait_for_kill()));
+                    }
+                    if kill_opt
+                        .as_mut()
+                        .as_pin_mut()
+                        .expect("kill future initialized")
+                        .poll(cx)
+                        .is_ready()
+                    {
+                        Poll::Ready(None)
+                    } else {
+                        Poll::Pending
+                    }
+                }
+            }
+        })
+        .await
+    };
+    if msg_trace.is_some() || ctx.trace_context().is_some() {
+        ctx.set_trace_context(None);
+    }
 
     match outcome {
-        None => StepAction::Stop(ExitReason::Killed),
         Some(Ok(Ok(()))) => match ctx.stop_request() {
-            StopRequest::None => StepAction::Continue,
-            StopRequest::Stop => StepAction::Stop(ExitReason::Normal),
-            StopRequest::Passivate => StepAction::Stop(ExitReason::Passivated),
+            StopRequest::None => None,
+            StopRequest::Stop => Some(Box::new(StepAction::Stop(ExitReason::Normal))),
+            StopRequest::Passivate => Some(Box::new(StepAction::Stop(ExitReason::Passivated))),
         },
-        Some(Ok(Err(err))) => StepAction::Fail {
+        None => Some(Box::new(StepAction::Stop(ExitReason::Killed))),
+        Some(Ok(Err(err))) => Some(Box::new(StepAction::Fail {
             reason: ExitReason::Failed(format!("{err}")),
             panicked: false,
-        },
-        Some(Err(panic_msg)) => StepAction::Fail {
+        })),
+        Some(Err(panic_msg)) => Some(Box::new(StepAction::Fail {
             reason: ExitReason::Panicked(panic_msg),
             panicked: true,
-        },
+        })),
     }
 }

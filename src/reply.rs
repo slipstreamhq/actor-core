@@ -54,6 +54,7 @@ impl<R> fmt::Debug for LocalReplyTo<R> {
 
 impl<R> LocalReplyTo<R> {
     /// Creates a new intra-core `(LocalReplyTo<R>, LocalOneshotFuture<R>)` pair.
+    #[inline]
     pub fn channel() -> (Self, LocalOneshotFuture<R>) {
         let state = Rc::new(RefCell::new(LocalOneshotState::Empty { waker: None }));
         (
@@ -74,20 +75,18 @@ impl<R> LocalReplyTo<R> {
     /// Sends the reply value to the awaiting caller.
     ///
     /// Returns `Err(value)` if the caller already cancelled or timed out.
+    #[inline]
     pub fn send(mut self, value: R) -> Result<(), R> {
         self.completed = true;
         let outcome = {
             let mut guard = self.state.borrow_mut();
-            match core::mem::replace(&mut *guard, LocalOneshotState::Closed) {
+            match &mut *guard {
                 LocalOneshotState::Empty { waker } => {
+                    let w = waker.take();
                     *guard = LocalOneshotState::Sent(value);
-                    Ok(waker)
+                    Ok(w)
                 }
-                LocalOneshotState::Closed => Err(value),
-                LocalOneshotState::Sent(existing) => {
-                    *guard = LocalOneshotState::Sent(existing);
-                    Err(value)
-                }
+                LocalOneshotState::Closed | LocalOneshotState::Sent(_) => Err(value),
             }
         };
         match outcome {
@@ -102,19 +101,20 @@ impl<R> LocalReplyTo<R> {
 }
 
 impl<R> Drop for LocalReplyTo<R> {
+    #[inline]
     fn drop(&mut self) {
         if self.completed {
             return;
         }
         let waker = {
             let mut guard = self.state.borrow_mut();
-            match core::mem::replace(&mut *guard, LocalOneshotState::Closed) {
-                LocalOneshotState::Empty { waker } => waker,
-                LocalOneshotState::Closed => None,
-                LocalOneshotState::Sent(val) => {
-                    *guard = LocalOneshotState::Sent(val);
-                    None
+            match &mut *guard {
+                LocalOneshotState::Empty { waker } => {
+                    let w = waker.take();
+                    *guard = LocalOneshotState::Closed;
+                    w
                 }
+                LocalOneshotState::Closed | LocalOneshotState::Sent(_) => None,
             }
         };
         if let Some(waker) = waker {
@@ -139,6 +139,7 @@ impl<R> Unpin for LocalOneshotFuture<R> {}
 impl<R> Future for LocalOneshotFuture<R> {
     type Output = Result<R, AskError>;
 
+    #[inline]
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let mut guard = self.state.borrow_mut();
         match &mut *guard {
@@ -161,12 +162,22 @@ impl<R> Future for LocalOneshotFuture<R> {
 }
 
 impl<R> Drop for LocalOneshotFuture<R> {
+    #[inline]
     fn drop(&mut self) {
         let dropped_value = {
             let mut guard = self.state.borrow_mut();
-            match core::mem::replace(&mut *guard, LocalOneshotState::Closed) {
-                LocalOneshotState::Sent(val) => Some(val),
-                LocalOneshotState::Empty { .. } | LocalOneshotState::Closed => None,
+            match &mut *guard {
+                LocalOneshotState::Closed => return,
+                LocalOneshotState::Empty { .. } => {
+                    *guard = LocalOneshotState::Closed;
+                    None
+                }
+                LocalOneshotState::Sent(_) => {
+                    match core::mem::replace(&mut *guard, LocalOneshotState::Closed) {
+                        LocalOneshotState::Sent(val) => Some(val),
+                        _ => unreachable!(),
+                    }
+                }
             }
         };
         drop(dropped_value);
@@ -214,34 +225,34 @@ mod shared {
     }
 
     impl<R> SharedOneshotTx<R> {
+        #[inline]
         pub(super) fn channel() -> (Self, ReplyFuture<R>) {
             let state = Arc::new(Mutex::new(SharedOneshotState::Empty { waker: None }));
             (
                 Self {
                     state: Arc::clone(&state),
                 },
-                ReplyFuture { state },
+                ReplyFuture { state: Some(state) },
             )
         }
 
+        #[inline]
         pub(super) fn is_closed(&self) -> bool {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             matches!(*guard, SharedOneshotState::Closed)
         }
 
+        #[inline]
         pub(super) fn send(self, value: R) -> Result<(), R> {
             let outcome = {
                 let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                match core::mem::replace(&mut *guard, SharedOneshotState::Closed) {
+                match &mut *guard {
                     SharedOneshotState::Empty { waker } => {
+                        let w = waker.take();
                         *guard = SharedOneshotState::Sent(value);
-                        Ok(waker)
+                        Ok(w)
                     }
-                    SharedOneshotState::Closed => Err(value),
-                    SharedOneshotState::Sent(existing) => {
-                        *guard = SharedOneshotState::Sent(existing);
-                        Err(value)
-                    }
+                    SharedOneshotState::Closed | SharedOneshotState::Sent(_) => Err(value),
                 }
             };
             match outcome {
@@ -254,16 +265,17 @@ mod shared {
             }
         }
 
+        #[inline]
         pub(super) fn close(self) {
             let waker = {
                 let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                match core::mem::replace(&mut *guard, SharedOneshotState::Closed) {
-                    SharedOneshotState::Empty { waker } => waker,
-                    SharedOneshotState::Closed => None,
-                    SharedOneshotState::Sent(val) => {
-                        *guard = SharedOneshotState::Sent(val);
-                        None
+                match &mut *guard {
+                    SharedOneshotState::Empty { waker } => {
+                        let w = waker.take();
+                        *guard = SharedOneshotState::Closed;
+                        w
                     }
+                    SharedOneshotState::Closed | SharedOneshotState::Sent(_) => None,
                 }
             };
             if let Some(waker) = waker {
@@ -274,7 +286,7 @@ mod shared {
 
     /// Future awaiting a reply sent through a cross-core [`ReplyTo<R>`].
     pub struct ReplyFuture<R> {
-        state: Arc<Mutex<SharedOneshotState<R>>>,
+        state: Option<Arc<Mutex<SharedOneshotState<R>>>>,
     }
 
     impl<R> fmt::Debug for ReplyFuture<R> {
@@ -288,31 +300,44 @@ mod shared {
     impl<R> Future for ReplyFuture<R> {
         type Output = Result<R, AskError>;
 
+        #[inline]
         fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            match &mut *guard {
-                SharedOneshotState::Empty { waker } => {
-                    if waker.as_ref().is_none_or(|w| !w.will_wake(cx.waker())) {
-                        *waker = Some(cx.waker().clone());
+            let this = self.get_mut();
+            let Some(state) = this.state.as_ref() else {
+                return Poll::Ready(Err(AskError::Closed));
+            };
+            let res = {
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                match &mut *guard {
+                    SharedOneshotState::Empty { waker } => {
+                        if waker.as_ref().is_none_or(|w| !w.will_wake(cx.waker())) {
+                            *waker = Some(cx.waker().clone());
+                        }
+                        return Poll::Pending;
                     }
-                    Poll::Pending
-                }
-                SharedOneshotState::Closed => Poll::Ready(Err(AskError::Closed)),
-                SharedOneshotState::Sent(_) => {
-                    let prev = core::mem::replace(&mut *guard, SharedOneshotState::Closed);
-                    match prev {
-                        SharedOneshotState::Sent(val) => Poll::Ready(Ok(val)),
-                        _ => unreachable!(),
+                    SharedOneshotState::Closed => Err(AskError::Closed),
+                    SharedOneshotState::Sent(_) => {
+                        let prev = core::mem::replace(&mut *guard, SharedOneshotState::Closed);
+                        match prev {
+                            SharedOneshotState::Sent(val) => Ok(val),
+                            _ => unreachable!(),
+                        }
                     }
                 }
-            }
+            };
+            this.state = None;
+            Poll::Ready(res)
         }
     }
 
     impl<R> Drop for ReplyFuture<R> {
+        #[inline]
         fn drop(&mut self) {
+            let Some(state) = self.state.take() else {
+                return;
+            };
             let dropped_value = {
-                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                 match core::mem::replace(&mut *guard, SharedOneshotState::Closed) {
                     SharedOneshotState::Sent(val) => Some(val),
                     SharedOneshotState::Empty { .. } | SharedOneshotState::Closed => None,

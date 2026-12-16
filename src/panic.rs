@@ -1,6 +1,11 @@
 //! Panic isolation boundary (`catch_unwind`) for actors on `std` targets.
 
 use alloc::{boxed::Box, string::String};
+use core::{
+    future::Future,
+    pin::Pin,
+    task::{Context, Poll},
+};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use crate::{error::PanicPolicy, runner::PollBoundary};
@@ -49,6 +54,20 @@ impl PollBoundary for StdPanicBoundary {
             }
             PanicPolicy::Isolate => {
                 catch_unwind(AssertUnwindSafe(f)).map_err(format_panic_payload)
+            }
+        }
+    }
+
+    #[inline]
+    fn poll_once<F: Future>(
+        &self,
+        future: Pin<&mut F>,
+        cx: &mut Context<'_>,
+    ) -> Result<Poll<F::Output>, String> {
+        match self.policy {
+            PanicPolicy::Propagate => Ok(future.poll(cx)),
+            PanicPolicy::Isolate => {
+                catch_unwind(AssertUnwindSafe(|| future.poll(cx))).map_err(format_panic_payload)
             }
         }
     }

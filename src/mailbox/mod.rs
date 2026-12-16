@@ -418,6 +418,29 @@ pub trait MailboxReceiver<M> {
         self.try_recv().map(|item| (item, None))
     }
 
+    /// Compact non-blocking dequeue optimized for the actor runner hot loop.
+    ///
+    /// Returns `Ok(Some(msg))` for a user message (writing `trace_out` only when a trace
+    /// context is present), `Ok(None)` when empty, or `Err(Box<SystemSignal>)` when a
+    /// high-priority system signal preempts user delivery, avoiding copying cold signal
+    /// variants or absent trace contexts on every user message.
+    #[inline]
+    fn try_recv_into(
+        &self,
+        trace_out: &mut Option<TraceContext>,
+    ) -> Result<Option<M>, Box<SystemSignal>> {
+        match self.try_recv_traced() {
+            Some((MailboxItem::User(msg), trace)) => {
+                if trace.is_some() {
+                    *trace_out = trace;
+                }
+                Ok(Some(msg))
+            }
+            Some((MailboxItem::System(sig), _)) => Err(Box::new(sig)),
+            None => Ok(None),
+        }
+    }
+
     /// Asynchronously waits for the next mailbox item alongside its optional W3C [`TraceContext`].
     fn recv_traced(&self) -> impl Future<Output = Option<(MailboxItem<M>, Option<TraceContext>)>> {
         async { self.recv().await.map(|item| (item, None)) }

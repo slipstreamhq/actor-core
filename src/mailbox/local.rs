@@ -143,6 +143,7 @@ impl<M> LocalMailboxState<M> {
         id
     }
 
+    #[inline]
     fn maybe_shrink_user_queue(&mut self) {
         if let Some(threshold) = self.config.shrink_threshold {
             if self.user_queue.is_empty() && self.user_queue.capacity() > threshold {
@@ -156,15 +157,31 @@ impl<M> LocalMailboxState<M> {
                     p.low = VecDeque::new();
                 }
             }
+            if let Some(tr) = &self.traces
+                && tr.normal.is_empty()
+                && tr.high.is_empty()
+                && tr.low.is_empty()
+                && (tr.normal.capacity() > threshold
+                    || tr.high.capacity() > threshold
+                    || tr.low.capacity() > threshold)
+            {
+                self.traces = None;
+            }
         }
     }
 
-    fn record_enqueue(&mut self) {
+    #[inline]
+    fn record_enqueue_len(&mut self, len: usize) {
         self.enqueued_total = self.enqueued_total.saturating_add(1);
-        let len = self.total_user_len();
         if len > self.high_water_mark {
             self.high_water_mark = len;
         }
+    }
+
+    #[inline]
+    fn record_enqueue(&mut self) {
+        let len = self.total_user_len();
+        self.record_enqueue_len(len);
     }
 
     fn ensure_traces(&mut self) -> &mut LocalTraceLanes {
@@ -292,7 +309,7 @@ impl<M> LocalMailboxState<M> {
         }
 
         let mut evicted = None;
-        if self.is_full() {
+        if self.user_queue.len() >= self.capacity {
             if allow_overflow && self.config.overflow == OverflowPolicy::DropOldest {
                 evicted = self.user_queue.pop_front();
                 if evicted.is_some()
@@ -312,7 +329,8 @@ impl<M> LocalMailboxState<M> {
         if let Some(tr) = &mut self.traces {
             tr.normal.push_back(trace);
         }
-        self.record_enqueue();
+        let len = self.user_queue.len();
+        self.record_enqueue_len(len);
         let recv_waker = self.recv_waker.take().map(|r| r.waker);
         Ok((recv_waker, evicted))
     }
@@ -344,8 +362,9 @@ impl<M> LocalMailboxState<M> {
         self.system_queue.pop_front()
     }
 
+    #[inline]
     fn pop_user_traced(&mut self) -> Option<(M, Option<TraceContext>)> {
-        let out = if let Some(p) = &mut self.priority {
+        if let Some(p) = &mut self.priority {
             if let Some(msg) = p.high.pop_front() {
                 let trace = self
                     .traces
@@ -375,11 +394,7 @@ impl<M> LocalMailboxState<M> {
             Some((msg, trace))
         } else {
             None
-        };
-        if self.total_user_len() == 0 {
-            self.traces = None;
         }
-        out
     }
 
     fn drain_all_user(&mut self) -> Vec<M> {
@@ -395,17 +410,79 @@ impl<M> LocalMailboxState<M> {
         out
     }
 
+    #[inline]
+    fn pop_any_into(
+        &mut self,
+        trace_out: &mut Option<TraceContext>,
+    ) -> (Result<Option<M>, Box<SystemSignal>>, Option<Waker>) {
+        if let Some(sig) = self.system_queue.pop_front() {
+            return (Err(Box::new(sig)), None);
+        }
+        let msg = if let Some(p) = &mut self.priority {
+            if let Some(m) = p.high.pop_front() {
+                if let Some(tr) = &mut self.traces
+                    && let Some(Some(tc)) = tr.high.pop_front()
+                {
+                    *trace_out = Some(tc);
+                }
+                Some(m)
+            } else if let Some(m) = self.user_queue.pop_front() {
+                if let Some(tr) = &mut self.traces
+                    && let Some(Some(tc)) = tr.normal.pop_front()
+                {
+                    *trace_out = Some(tc);
+                }
+                Some(m)
+            } else if let Some(m) = p.low.pop_front() {
+                if let Some(tr) = &mut self.traces
+                    && let Some(Some(tc)) = tr.low.pop_front()
+                {
+                    *trace_out = Some(tc);
+                }
+                Some(m)
+            } else {
+                None
+            }
+        } else if let Some(m) = self.user_queue.pop_front() {
+            if let Some(tr) = &mut self.traces
+                && let Some(Some(tc)) = tr.normal.pop_front()
+            {
+                *trace_out = Some(tc);
+            }
+            Some(m)
+        } else {
+            None
+        };
+        if let Some(msg) = msg {
+            if self.user_queue.is_empty() {
+                self.maybe_shrink_user_queue();
+            }
+            let sender_waker =
+                if !self.send_waiters.is_empty() && !self.is_full() && self.is_accepting_user() {
+                    self.send_waiters.pop_front().map(|w| w.waker)
+                } else {
+                    None
+                };
+            return (Ok(Some(msg)), sender_waker);
+        }
+        (Ok(None), None)
+    }
+
+    #[inline]
     fn pop_any_traced(&mut self) -> (Option<TracedMailboxItem<M>>, Option<Waker>) {
         if let Some(sig) = self.system_queue.pop_front() {
             return (Some((MailboxItem::System(sig), None)), None);
         }
         if let Some((msg, trace)) = self.pop_user_traced() {
-            self.maybe_shrink_user_queue();
-            let sender_waker = if !self.is_full() && self.is_accepting_user() {
-                self.send_waiters.pop_front().map(|w| w.waker)
-            } else {
-                None
-            };
+            if self.user_queue.is_empty() {
+                self.maybe_shrink_user_queue();
+            }
+            let sender_waker =
+                if !self.send_waiters.is_empty() && !self.is_full() && self.is_accepting_user() {
+                    self.send_waiters.pop_front().map(|w| w.waker)
+                } else {
+                    None
+                };
             return (Some((MailboxItem::User(msg), trace)), sender_waker);
         }
         (None, None)
@@ -536,6 +613,7 @@ impl<M> LocalMailboxTx<M> {
     }
 
     /// Attempts to enqueue `msg` alongside an explicit W3C [`TraceContext`].
+    #[inline]
     pub fn try_send_traced(
         &self,
         msg: M,
@@ -543,8 +621,12 @@ impl<M> LocalMailboxTx<M> {
     ) -> Result<(), TrySendError<M>> {
         let (result, dead_letter) = {
             let mut state = self.state.borrow_mut();
-            let dl = state.dead_letter.clone();
-            (state.try_push_user(msg, trace, true), dl)
+            let res = state.try_push_user(msg, trace, true);
+            let dl = match &res {
+                Ok((_, Some(_))) | Err(TrySendError::Closed(_)) => state.dead_letter.clone(),
+                _ => None,
+            };
+            (res, dl)
         };
         match result {
             Ok((recv_waker, evicted)) => {
@@ -738,7 +820,6 @@ impl<M> Future for LocalSendFuture<'_, M> {
         };
         let (outcome, dead_letter) = {
             let mut state = this.tx.state.borrow_mut();
-            let dl = state.dead_letter.clone();
             let res = match state.try_push_user(msg, trace, false) {
                 Ok((recv_waker, evicted)) => {
                     if let Some(id) = this.waiter_id.take()
@@ -786,6 +867,10 @@ impl<M> Future for LocalSendFuture<'_, M> {
                 Err(TrySendError::Unavailable) => {
                     unreachable!("local mailbox never returns TrySendError::Unavailable")
                 }
+            };
+            let dl = match &res {
+                Err(Ok(_)) => state.dead_letter.clone(),
+                _ => None,
             };
             (res, dl)
         };
@@ -1150,14 +1235,17 @@ impl<M: 'static> SelfMsgSender<M> for LocalMailboxTx<M> {
 }
 
 impl<M> MailboxReceiver<M> for LocalMailboxRx<M> {
+    #[inline]
     fn try_recv_system(&self) -> Option<SystemSignal> {
         self.state.borrow_mut().pop_system()
     }
 
+    #[inline]
     fn try_recv(&self) -> Option<MailboxItem<M>> {
         self.try_recv_traced().map(|(item, _)| item)
     }
 
+    #[inline]
     fn try_recv_traced(&self) -> Option<(MailboxItem<M>, Option<TraceContext>)> {
         let (item, sender_waker) = {
             let mut state = self.state.borrow_mut();
@@ -1167,6 +1255,21 @@ impl<M> MailboxReceiver<M> for LocalMailboxRx<M> {
             waker.wake();
         }
         item
+    }
+
+    #[inline]
+    fn try_recv_into(
+        &self,
+        trace_out: &mut Option<TraceContext>,
+    ) -> Result<Option<M>, Box<SystemSignal>> {
+        let (res, sender_waker) = {
+            let mut state = self.state.borrow_mut();
+            state.pop_any_into(trace_out)
+        };
+        if let Some(waker) = sender_waker {
+            waker.wake();
+        }
+        res
     }
 
     #[inline]
