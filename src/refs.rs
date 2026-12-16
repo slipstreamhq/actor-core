@@ -7,7 +7,8 @@ use crate::{
     error::{AskError, SendError, ShardError, TrySendError},
     id::{ActorId, WatcherId},
     mailbox::{
-        LocalMailboxTx, LocalSendFuture, MailboxMetrics, SystemSignal, local::LocalWatchCallback,
+        LocalMailboxTx, LocalSendFuture, MailboxMetrics, SelfMsgSender, SystemSignal,
+        TrackedMailbox, local::LocalWatchCallback,
     },
     observer::ActorSysStatus,
     reply::{ReplyChannel, ReplyTo},
@@ -228,10 +229,34 @@ impl<M> LocalRef<M> {
         self.tx.watch(callback)
     }
 
+    /// Returns a type-erased [`TrackedMailbox`] handle backed by this actor's mailbox
+    /// with zero additional heap allocation.
+    #[inline]
+    pub fn tracked_handle(&self) -> Rc<dyn TrackedMailbox>
+    where
+        M: 'static,
+    {
+        self.tx.tracked_handle()
+    }
+
     /// Cancels a previously registered watcher subscription.
     #[inline]
     pub fn unwatch(&self, id: WatcherId) -> bool {
         self.tx.unwatch(id)
+    }
+}
+
+impl<M: 'static> SelfMsgSender<M> for LocalRef<M> {
+    fn send_self(&self, msg: M) -> Pin<Box<dyn Future<Output = Result<(), SendError<M>>>>> {
+        self.tx.send_self(msg)
+    }
+
+    fn send_self_traced(
+        &self,
+        msg: M,
+        trace: Option<TraceContext>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), SendError<M>>>>> {
+        self.tx.send_self_traced(msg, trace)
     }
 }
 

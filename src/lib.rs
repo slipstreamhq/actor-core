@@ -81,10 +81,10 @@ pub use crate::{
     lambda::{AsyncFnActor, FnActor, FnContext},
     mailbox::{
         DeadLetterHook, DownEvent, LocalKillFuture, LocalMailboxRx, LocalMailboxTx,
-        LocalRecvTracedFuture, MailboxConfig, MailboxItem, MailboxMetrics, MailboxReceiver,
-        MessagePriority, OverflowPolicy, SelfMsgSender, SendDeadLetterHook, SendSignalSender,
-        StashBuffer, SystemSignal, local_mailbox, local_mailbox_with_dead_letters,
-        local_priority_mailbox,
+        LocalRecvIntoMutFuture, LocalRecvTracedFuture, MailboxConfig, MailboxItem, MailboxMetrics,
+        MailboxReceiver, MailboxRecvItem, MessagePriority, OverflowPolicy, SelfMsgSender,
+        SendDeadLetterHook, SendSignalSender, StashBuffer, SystemSignal, TrackedMailbox,
+        local_mailbox, local_mailbox_with_dead_letters, local_priority_mailbox,
     },
     observer::{
         ActorMailboxEntry, ActorSysStatus, ClusterObserverSnapshot, EntityLifecycleState,
@@ -155,8 +155,11 @@ pub use crate::{
         wal_event_transfer_encoded_len,
     },
     reply::{LocalOneshotFuture, LocalReplyTo, ReplyChannel, ReplySink, ReplyTo},
-    runner::{NoCatchBoundary, PollBoundary, RunnerHooks, run_actor},
-    runtime::{ActorRuntime, Instant, timeout},
+    runner::{
+        NoCatchBoundary, PollBoundary, RunnerHooks, run_actor, run_actor_with_guard,
+        run_actor_with_handles,
+    },
+    runtime::{ActorRuntime, Instant, RuntimeHandle, timeout},
     sharding::{EntityConfig, HashPartitioner, LocalShardRegion, Partitioner},
     state_store::{
         ConflictAction, DurableStateActor, DurableStateAdapter, DurableStateConfig,
@@ -224,8 +227,9 @@ pub use crate::{
     heir::{SharedHeirGuard, SharedHeirSlot},
     mailbox::{
         SharedKillFuture, SharedMailboxRx, SharedMailboxTx, SharedRecvFuture,
-        SharedRecvSystemFuture, SharedRecvTracedFuture, SharedSendFuture, SharedWatchCallback,
-        shared_mailbox, shared_mailbox_with_dead_letters, shared_priority_mailbox,
+        SharedRecvIntoMutFuture, SharedRecvSystemFuture, SharedRecvTracedFuture,
+        SharedRecvTracedMutFuture, SharedSendFuture, SharedWatchCallback, shared_mailbox,
+        shared_mailbox_with_dead_letters, shared_priority_mailbox,
     },
     panic::StdPanicBoundary,
     reply::ReplyFuture,

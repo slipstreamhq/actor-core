@@ -12588,3 +12588,81 @@ fn hot_path_edge_cases_lru_slab_drain_idle_cancel_order_and_leaked_trace_guard()
         );
     }
 }
+
+#[test]
+fn inline_control_signals_preserve_strict_fifo_order_local_and_shared() {
+    let id_gen = ActorIdGenerator::new(NodeId::LOCAL, ShardId::LOCAL);
+    let peer = id_gen.next_id();
+    let down = DownEvent {
+        actor_id: peer,
+        incarnation: Incarnation::INITIAL,
+        reason: ExitReason::Normal,
+    };
+
+    // LocalMailbox: single simple signals (zero-alloc inline), consecutive simple signals,
+    // and mixed simple + payload signals must preserve exact FIFO order and system_len.
+    {
+        let aid = id_gen.next_id();
+        let (tx, mut rx) = local_mailbox::<u32>(aid, MailboxConfig::bounded(8));
+        tx.try_send(1).unwrap();
+        tx.send_system(SystemSignal::Inspect).unwrap();
+        assert_eq!(tx.metrics().system_len, 1);
+        assert!(matches!(
+            rx.try_recv_batch_item(),
+            Some(actor_core::MailboxRecvItem::System(sig)) if *sig == SystemSignal::Inspect
+        ));
+        assert_eq!(tx.metrics().system_len, 0);
+
+        // Two simple signals then payload signal -> transitions from inline to queued preserving FIFO.
+        tx.send_system(SystemSignal::Stop).unwrap();
+        tx.send_system(SystemSignal::Timer(42)).unwrap();
+        tx.send_system(SystemSignal::Down(down.clone())).unwrap();
+        tx.send_system(SystemSignal::DrainAndStop).unwrap();
+        assert_eq!(tx.metrics().system_len, 4);
+
+        assert_eq!(rx.try_recv_system(), Some(SystemSignal::Stop));
+        assert_eq!(rx.try_recv_system(), Some(SystemSignal::Timer(42)));
+        assert_eq!(rx.try_recv_system(), Some(SystemSignal::Down(down.clone())));
+        assert_eq!(rx.try_recv_system(), Some(SystemSignal::DrainAndStop));
+        assert_eq!(tx.metrics().system_len, 0);
+        assert_eq!(rx.try_recv_system(), None);
+
+        // After draining queue back to empty, a fresh simple signal uses inline slot again.
+        tx.send_system(SystemSignal::Kill).unwrap();
+        assert_eq!(tx.metrics().system_len, 1);
+        assert_eq!(rx.try_recv_system(), Some(SystemSignal::Kill));
+        assert_eq!(tx.metrics().system_len, 0);
+    }
+
+    #[cfg(feature = "std")]
+    {
+        let aid = id_gen.next_id();
+        let (tx, mut rx) = actor_core::shared_mailbox::<u32>(aid, MailboxConfig::bounded(8));
+        tx.try_send(1).unwrap();
+        tx.send_system(SystemSignal::Inspect).unwrap();
+        assert_eq!(tx.metrics().system_len, 1);
+        assert!(matches!(
+            rx.try_recv_batch_item(),
+            Some(actor_core::MailboxRecvItem::System(sig)) if *sig == SystemSignal::Inspect
+        ));
+        assert_eq!(tx.metrics().system_len, 0);
+
+        tx.send_system(SystemSignal::Stop).unwrap();
+        tx.send_system(SystemSignal::Timer(7)).unwrap();
+        tx.send_system(SystemSignal::Exit(down.clone())).unwrap();
+        tx.send_system(SystemSignal::Passivate).unwrap();
+        assert_eq!(tx.metrics().system_len, 4);
+
+        assert_eq!(rx.try_recv_system(), Some(SystemSignal::Stop));
+        assert_eq!(rx.try_recv_system(), Some(SystemSignal::Timer(7)));
+        assert_eq!(rx.try_recv_system(), Some(SystemSignal::Exit(down)));
+        assert_eq!(rx.try_recv_system(), Some(SystemSignal::Passivate));
+        assert_eq!(tx.metrics().system_len, 0);
+        assert_eq!(rx.try_recv_system(), None);
+
+        tx.send_system(SystemSignal::Kill).unwrap();
+        assert_eq!(tx.metrics().system_len, 1);
+        assert_eq!(rx.try_recv_system(), Some(SystemSignal::Kill));
+        assert_eq!(tx.metrics().system_len, 0);
+    }
+}

@@ -13,8 +13,8 @@ use std::sync::Arc;
 
 use actor_core::{
     ActorId, AskError, DeadLetterReason, ExitReason, HeirError, Incarnation, LocalId,
-    MailboxConfig, MailboxItem, MailboxReceiver, MessagePriority, NodeId, OverflowPolicy, ReplyTo,
-    SendError, ShardId, SharedHeirSlot, SystemSignal, shared_mailbox,
+    MailboxConfig, MailboxItem, MailboxReceiver, MailboxRecvItem, MessagePriority, NodeId,
+    OverflowPolicy, ReplyTo, SendError, ShardId, SharedHeirSlot, SystemSignal, shared_mailbox,
     shared_mailbox_with_dead_letters, shared_priority_mailbox,
 };
 use loom::sync::atomic::{AtomicUsize, Ordering};
@@ -380,5 +380,183 @@ fn loom_prod_shared_mailbox_batched_system_preemption_and_close_unread() {
             expected_unread,
             "UnreadOnClose must include both local-cached and shared unread items"
         );
+    });
+}
+
+#[test]
+fn loom_prod_shared_mailbox_mut_recv_packed_local_state_no_lost_wakeup() {
+    // Sub-model 1: `&mut rx` fast path (`try_recv_into_mut`) packed `local_state`
+    // (`fetch_sub` vs `fetch_or(SEND_WAITERS_BIT)`) never loses a blocked sender wakeup.
+    loom::model(|| {
+        let (tx, mut rx) = shared_mailbox::<u32>(actor_id(8), MailboxConfig::bounded(4));
+        tx.try_send(1).unwrap();
+        tx.try_send(2).unwrap();
+        tx.try_send(3).unwrap();
+        tx.try_send(4).unwrap();
+
+        let mut trace = None;
+        // First `&mut` pop steals [2, 3] into `rx.local` in a single lock while [4] stays shared.
+        assert_eq!(rx.try_recv_into_mut(&mut trace).unwrap(), Some(1));
+        tx.try_send(5).unwrap();
+        assert_eq!(tx.metrics().user_len, 4);
+
+        let tx_blocked = tx.clone();
+        let t_send = loom::thread::spawn(move || loom::future::block_on(tx_blocked.send(6)));
+
+        // Single `&mut` fast pop from `rx.local` must wake `t_send` before any later state pop.
+        assert_eq!(rx.try_recv_into_mut(&mut trace).unwrap(), Some(2));
+        assert_eq!(t_send.join().unwrap(), Ok(()));
+
+        let mut rest = Vec::with_capacity(4);
+        for _ in 0..4 {
+            match rx.try_recv_into_mut(&mut trace) {
+                Ok(Some(v)) => rest.push(v),
+                other => panic!("unexpected mailbox item: {other:?}"),
+            }
+        }
+        assert_eq!(rest, vec![3, 4, 5, 6]);
+        assert_eq!(rx.user_len(), 0);
+    });
+
+    // Sub-model 2: `recv_traced_mut` + `was_empty_after_recv` + concurrent send never misses items.
+    loom::model(|| {
+        let (tx, mut rx) = shared_mailbox::<u32>(actor_id(9), MailboxConfig::bounded(4));
+        tx.try_send(10).unwrap();
+
+        let tx2 = tx.clone();
+        let t_send = loom::thread::spawn(move || {
+            tx2.try_send(20).unwrap();
+        });
+
+        let (a, b) = loom::future::block_on(async move {
+            let first = rx.recv_traced_mut().await;
+            let second = if rx.was_empty_after_recv() {
+                // Skip `try_recv_into_mut` just like `drive_actor_loop` does!
+                rx.recv_traced_mut().await
+            } else {
+                let mut tr = None;
+                match rx.try_recv_into_mut(&mut tr) {
+                    Ok(Some(v)) => Some((MailboxItem::User(v), tr)),
+                    Ok(None) => rx.recv_traced_mut().await,
+                    Err(sig) => Some((MailboxItem::System(*sig), None)),
+                }
+            };
+            (first, second)
+        });
+        t_send.join().unwrap();
+
+        assert!(matches!(a, Some((MailboxItem::User(10), None))));
+        assert!(matches!(b, Some((MailboxItem::User(20), None))));
+    });
+}
+
+#[test]
+fn loom_prod_shared_mailbox_deferred_batch_credit_and_refill_with_waiters() {
+    // Sub-model 1: Capacity 16 activates `batch_cap == 8` and `flush_stride == 2`.
+    // Refill under active `send_waiters` + deferred `unflushed_pops` + `flush_local_credit`
+    // + multi-producer wake must never lose a wakeup and must preserve strict FIFO order.
+    loom::model(|| {
+        let (tx, mut rx) = shared_mailbox::<u32>(actor_id(10), MailboxConfig::bounded(16));
+        for i in 1..=16 {
+            tx.try_send(i).unwrap();
+        }
+        assert_eq!(tx.metrics().user_len, 16);
+
+        // Two producers park on a full mailbox before the consumer refills its local batch.
+        let tx_p1 = tx.clone();
+        let t_p1 = loom::thread::spawn(move || loom::future::block_on(tx_p1.send(17)));
+        let tx_p2 = tx.clone();
+        let t_p2 = loom::thread::spawn(move || loom::future::block_on(tx_p2.send(18)));
+
+        // Pop 1 via slow batch path -> steals [2..=9] into `rx.local` even while producers are parked,
+        // freeing 1 slot and waking one producer.
+        assert!(matches!(rx.try_recv_batch_item(), Some(MailboxRecvItem::User(1))));
+        // Pop 2 via fast local batch path (`unflushed_pops = 1 < flush_stride = 2`), then flush
+        // explicitly just like `drive_actor_loop` does before suspending/yielding.
+        assert!(matches!(rx.try_recv_batch_item(), Some(MailboxRecvItem::User(2))));
+        rx.flush_local_credit();
+
+        // Both producers MUST complete now (2 slots freed!) without any further consumer pops.
+        assert_eq!(t_p1.join().unwrap(), Ok(()));
+        assert_eq!(t_p2.join().unwrap(), Ok(()));
+
+        // Drain the remaining 16 items and verify every item arrived once (17 & 18 in some order).
+        let mut rest = Vec::with_capacity(16);
+        for _ in 0..16 {
+            match rx.try_recv_batch_item() {
+                Some(MailboxRecvItem::User(v)) => rest.push(v),
+                other => panic!("unexpected mailbox item: {other:?}"),
+            }
+        }
+        rx.flush_local_credit();
+        assert_eq!(&rest[..14], &[3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+        let mut tail = rest[14..].to_vec();
+        tail.sort_unstable();
+        assert_eq!(tail, vec![17, 18]);
+        assert_eq!(rx.user_len(), 0);
+    });
+
+    // Sub-model 2: System signal preemption while `unflushed_pops > 0` flushes deferred credit
+    // and wakes blocked producers immediately, AND `recv_into_mut` + `was_empty_after_recv`
+    // never misses a concurrent send.
+    loom::model(|| {
+        let (tx, mut rx) = shared_mailbox::<u32>(actor_id(11), MailboxConfig::bounded(16));
+        for i in 1..=16 {
+            tx.try_send(i).unwrap();
+        }
+        // First pop steals [2..=9] into `local`; refill 16th slot.
+        assert!(matches!(rx.try_recv_batch_item(), Some(MailboxRecvItem::User(1))));
+        tx.try_send(17).unwrap();
+
+        // Pop 2 (`unflushed_pops == 1`, NOT yet flushed!).
+        assert!(matches!(rx.try_recv_batch_item(), Some(MailboxRecvItem::User(2))));
+
+        // Producer blocks on full while a system signal arrives concurrently.
+        let tx_blocked = tx.clone();
+        let t_send = loom::thread::spawn(move || loom::future::block_on(tx_blocked.send(18)));
+        let tx_sys = tx.clone();
+        let t_sys = loom::thread::spawn(move || {
+            let _ = tx_sys.send_system(SystemSignal::Inspect);
+        });
+
+        t_sys.join().unwrap();
+        // Next batch pop sees `has_system == true`, enters slow path, flushes `unflushed_pops == 1`,
+        // wakes `t_send`, and returns `Inspect` ahead of cached item `3`.
+        assert!(matches!(
+            rx.try_recv_batch_item(),
+            Some(MailboxRecvItem::System(sig)) if *sig == SystemSignal::Inspect
+        ));
+        assert_eq!(t_send.join().unwrap(), Ok(()));
+        assert!(matches!(rx.try_recv_batch_item(), Some(MailboxRecvItem::User(3))));
+        rx.flush_local_credit();
+    });
+
+    // Sub-model 3: `recv_into_mut` + `was_empty_after_recv` + concurrent send never misses items.
+    loom::model(|| {
+        let (tx, mut rx) = shared_mailbox::<u32>(actor_id(12), MailboxConfig::bounded(4));
+        tx.try_send(10).unwrap();
+
+        let tx2 = tx.clone();
+        let t_send = loom::thread::spawn(move || {
+            tx2.try_send(20).unwrap();
+        });
+
+        let (a, b) = loom::future::block_on(async move {
+            let first = rx.recv_into_mut().await;
+            let second = if rx.was_empty_after_recv() {
+                rx.recv_into_mut().await
+            } else {
+                match rx.try_recv_batch_item() {
+                    Some(item) => item,
+                    None => rx.recv_into_mut().await,
+                }
+            };
+            rx.flush_local_credit();
+            (first, second)
+        });
+        t_send.join().unwrap();
+
+        assert!(matches!(a, MailboxRecvItem::User(10)));
+        assert!(matches!(b, MailboxRecvItem::User(20)));
     });
 }

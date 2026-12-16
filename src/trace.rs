@@ -516,6 +516,22 @@ std::thread_local! {
     static CURRENT_TRACE_CONTEXT: Cell<Option<TraceContext>> = const { Cell::new(None) };
 }
 
+/// Fast 1-byte check returning `true` when an ambient thread-local [`TraceContext`] is active.
+#[cfg(feature = "std")]
+#[inline]
+pub(crate) fn has_ambient_trace() -> bool {
+    HAS_TRACE_CONTEXT.with(Cell::get)
+}
+
+/// Clears any leaked ambient thread-local [`TraceContext`] (cold defensive path).
+#[cfg(feature = "std")]
+#[cold]
+#[inline(never)]
+pub(crate) fn clear_ambient_trace() {
+    CURRENT_TRACE_CONTEXT.with(|slot| slot.set(None));
+    HAS_TRACE_CONTEXT.with(|flag| flag.set(false));
+}
+
 /// Returns the ambient [`TraceContext`] active on the current executor thread (`None` in pure `#![no_std]`).
 #[inline]
 pub fn current_trace_context() -> Option<TraceContext> {

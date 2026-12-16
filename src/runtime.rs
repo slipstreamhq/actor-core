@@ -139,9 +139,10 @@ impl<R: ActorRuntime> DynActorRuntime for RuntimeBridge<R> {
     }
 }
 
-/// Type-erased [`ActorRuntime`] handle used internally by [`ActorContext`](crate::actor::ActorContext).
+/// Type-erased [`ActorRuntime`] handle used internally by [`ActorContext`](crate::actor::ActorContext)
+/// and reusable across actors on the same shard via [`crate::run_actor_with_handles`].
 #[derive(Clone)]
-pub(crate) struct RuntimeHandle {
+pub struct RuntimeHandle {
     inner: Rc<dyn DynActorRuntime>,
 }
 
@@ -152,7 +153,8 @@ impl fmt::Debug for RuntimeHandle {
 }
 
 impl RuntimeHandle {
-    pub(crate) fn new<R: ActorRuntime>(runtime: R, id_gen: Rc<ActorIdGenerator>) -> Self {
+    /// Creates a reusable type-erased runtime handle bound to `runtime` and `id_gen`.
+    pub fn new<R: ActorRuntime>(runtime: R, id_gen: Rc<ActorIdGenerator>) -> Self {
         Self {
             inner: Rc::new(RuntimeBridge { runtime, id_gen }),
         }

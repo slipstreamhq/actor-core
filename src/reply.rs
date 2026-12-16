@@ -40,8 +40,7 @@ enum LocalOneshotState<R> {
 
 /// Zero-atomic intra-core reply handle for `!Send` or same-shard `ask` requests.
 pub struct LocalReplyTo<R> {
-    state: Rc<RefCell<LocalOneshotState<R>>>,
-    completed: bool,
+    state: Option<Rc<RefCell<LocalOneshotState<R>>>>,
 }
 
 impl<R> fmt::Debug for LocalReplyTo<R> {
@@ -59,17 +58,19 @@ impl<R> LocalReplyTo<R> {
         let state = Rc::new(RefCell::new(LocalOneshotState::Empty { waker: None }));
         (
             Self {
-                state: Rc::clone(&state),
-                completed: false,
+                state: Some(Rc::clone(&state)),
             },
-            LocalOneshotFuture { state },
+            LocalOneshotFuture { state: Some(state) },
         )
     }
 
     /// Returns `true` if the caller has dropped its reply future (e.g., timed out).
     #[inline]
     pub fn is_closed(&self) -> bool {
-        matches!(*self.state.borrow(), LocalOneshotState::Closed)
+        match &self.state {
+            None => true,
+            Some(state) => matches!(*state.borrow(), LocalOneshotState::Closed),
+        }
     }
 
     /// Sends the reply value to the awaiting caller.
@@ -77,9 +78,11 @@ impl<R> LocalReplyTo<R> {
     /// Returns `Err(value)` if the caller already cancelled or timed out.
     #[inline]
     pub fn send(mut self, value: R) -> Result<(), R> {
-        self.completed = true;
+        let Some(state) = self.state.take() else {
+            return Err(value);
+        };
         let outcome = {
-            let mut guard = self.state.borrow_mut();
+            let mut guard = state.borrow_mut();
             match &mut *guard {
                 LocalOneshotState::Empty { waker } => {
                     let w = waker.take();
@@ -103,11 +106,11 @@ impl<R> LocalReplyTo<R> {
 impl<R> Drop for LocalReplyTo<R> {
     #[inline]
     fn drop(&mut self) {
-        if self.completed {
+        let Some(state) = self.state.take() else {
             return;
-        }
+        };
         let waker = {
-            let mut guard = self.state.borrow_mut();
+            let mut guard = state.borrow_mut();
             match &mut *guard {
                 LocalOneshotState::Empty { waker } => {
                     let w = waker.take();
@@ -125,7 +128,7 @@ impl<R> Drop for LocalReplyTo<R> {
 
 /// Future awaiting a reply sent through [`LocalReplyTo<R>`].
 pub struct LocalOneshotFuture<R> {
-    state: Rc<RefCell<LocalOneshotState<R>>>,
+    state: Option<Rc<RefCell<LocalOneshotState<R>>>>,
 }
 
 impl<R> fmt::Debug for LocalOneshotFuture<R> {
@@ -141,31 +144,42 @@ impl<R> Future for LocalOneshotFuture<R> {
 
     #[inline]
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut guard = self.state.borrow_mut();
-        match &mut *guard {
-            LocalOneshotState::Empty { waker } => {
-                if waker.as_ref().is_none_or(|w| !w.will_wake(cx.waker())) {
-                    *waker = Some(cx.waker().clone());
+        let this = self.get_mut();
+        let Some(state) = this.state.as_ref() else {
+            return Poll::Ready(Err(AskError::Closed));
+        };
+        let res = {
+            let mut guard = state.borrow_mut();
+            match &mut *guard {
+                LocalOneshotState::Empty { waker } => {
+                    if waker.as_ref().is_none_or(|w| !w.will_wake(cx.waker())) {
+                        *waker = Some(cx.waker().clone());
+                    }
+                    return Poll::Pending;
                 }
-                Poll::Pending
-            }
-            LocalOneshotState::Closed => Poll::Ready(Err(AskError::Closed)),
-            LocalOneshotState::Sent(_) => {
-                let prev = core::mem::replace(&mut *guard, LocalOneshotState::Closed);
-                match prev {
-                    LocalOneshotState::Sent(val) => Poll::Ready(Ok(val)),
-                    _ => unreachable!(),
+                LocalOneshotState::Closed => Err(AskError::Closed),
+                LocalOneshotState::Sent(_) => {
+                    let prev = core::mem::replace(&mut *guard, LocalOneshotState::Closed);
+                    match prev {
+                        LocalOneshotState::Sent(val) => Ok(val),
+                        _ => unreachable!(),
+                    }
                 }
             }
-        }
+        };
+        this.state = None;
+        Poll::Ready(res)
     }
 }
 
 impl<R> Drop for LocalOneshotFuture<R> {
     #[inline]
     fn drop(&mut self) {
+        let Some(state) = self.state.take() else {
+            return;
+        };
         let dropped_value = {
-            let mut guard = self.state.borrow_mut();
+            let mut guard = state.borrow_mut();
             match &mut *guard {
                 LocalOneshotState::Closed => return,
                 LocalOneshotState::Empty { .. } => {
@@ -354,7 +368,9 @@ pub use shared::ReplyFuture;
 enum ReplyToInner<R> {
     #[cfg(feature = "std")]
     Shared(shared::SharedOneshotTx<R>),
-    Custom(Box<dyn ReplySink<R> + Send>),
+    /// Thin-pointer wrapper around the cold custom/remote sink so `ReplyTo<R>`
+    /// stays 16 bytes (down from 24) on every in-process protocol message.
+    Custom(Box<Box<dyn ReplySink<R> + Send>>),
 }
 
 /// Transport-agnostic, `Send` reply token for local, cross-shard, and future remote `ask` calls.
@@ -379,13 +395,14 @@ impl<R> ReplyTo<R> {
     /// Horizon 2 network correlation sink or a `no_std` simulated transport sink).
     pub fn from_sink(sink: Box<dyn ReplySink<R> + Send>) -> Self {
         Self {
-            inner: Some(ReplyToInner::Custom(sink)),
+            inner: Some(ReplyToInner::Custom(Box::new(sink))),
         }
     }
 
     /// Creates a cross-core `(ReplyTo<R>, ReplyFuture<R>)` pair backed by a single-allocation
     /// shared oneshot compatible with Glommio's `ForeignWake`.
     #[cfg(feature = "std")]
+    #[inline]
     pub fn channel() -> (Self, ReplyFuture<R>) {
         let (tx, rx) = shared::SharedOneshotTx::channel();
         (
@@ -410,23 +427,25 @@ impl<R> ReplyTo<R> {
     /// Sends the reply value back to the caller.
     ///
     /// Returns `Err(value)` if the caller is already gone.
+    #[inline]
     pub fn send(mut self, value: R) -> Result<(), R> {
         match self.inner.take() {
             None => Err(value),
             #[cfg(feature = "std")]
             Some(ReplyToInner::Shared(tx)) => tx.send(value),
-            Some(ReplyToInner::Custom(sink)) => sink.send(value),
+            Some(ReplyToInner::Custom(sink)) => (*sink).send(value),
         }
     }
 }
 
 impl<R> Drop for ReplyTo<R> {
+    #[inline]
     fn drop(&mut self) {
         match self.inner.take() {
             None => {}
             #[cfg(feature = "std")]
             Some(ReplyToInner::Shared(tx)) => tx.close(),
-            Some(ReplyToInner::Custom(sink)) => sink.close(),
+            Some(ReplyToInner::Custom(sink)) => (*sink).close(),
         }
     }
 }

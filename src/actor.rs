@@ -20,7 +20,7 @@ use crate::{
         local_mailbox,
     },
     refs::LocalRef,
-    runner::{PollBoundary, RunnerHooks, run_actor},
+    runner::{PollBoundary, RunnerHooks, run_actor_with_handles},
     runtime::{ActorRuntime, Instant, RuntimeHandle},
     supervision::ActorConfig,
     timer::{TimerHandle, TimerRegistry, cancel_all_timers},
@@ -291,28 +291,79 @@ impl ShardServices {
     }
 }
 
+#[cfg(feature = "std")]
+struct SharedSelfOps<M> {
+    to_any: fn(&crate::mailbox::SharedMailboxTx<M>) -> Arc<dyn Any + Send + Sync>,
+    to_send_signal: fn(&crate::mailbox::SharedMailboxTx<M>) -> SendSignalSender,
+}
+
+struct CustomSelfBacking<M> {
+    self_local: Option<LocalRef<M>>,
+    self_any_ref: Option<Arc<dyn Any + Send + Sync>>,
+    send_signal_tx: Option<SendSignalSender>,
+    self_msg_tx: Rc<dyn SelfMsgSender<M>>,
+}
+
+enum SelfMailboxBacking<M> {
+    Local(LocalRef<M>),
+    #[cfg(feature = "std")]
+    Shared {
+        tx: crate::mailbox::SharedMailboxTx<M>,
+        ops: SharedSelfOps<M>,
+    },
+    Custom(Box<CustomSelfBacking<M>>),
+}
+
+struct ActorContextCold<M> {
+    signal_tx: OnceCell<SignalSender>,
+    self_msg_tx: OnceCell<Rc<dyn SelfMsgSender<M>>>,
+    #[cfg(feature = "std")]
+    send_signal_tx: OnceCell<SendSignalSender>,
+    #[cfg(feature = "std")]
+    self_any_ref: OnceCell<Arc<dyn Any + Send + Sync>>,
+    timers: OnceCell<Rc<RefCell<TimerRegistry>>>,
+    children: OnceCell<Rc<RefCell<ChildRegistry>>>,
+    links: OnceCell<Rc<RefCell<LinkRegistry>>>,
+    passivate_hook: Option<Rc<dyn Fn()>>,
+}
+
+impl<M> ActorContextCold<M> {
+    fn new(signal_tx: Option<SignalSender>, passivate_hook: Option<Rc<dyn Fn()>>) -> Self {
+        let signal_tx_cell = match signal_tx {
+            Some(s) => OnceCell::from(s),
+            None => OnceCell::new(),
+        };
+        Self {
+            signal_tx: signal_tx_cell,
+            self_msg_tx: OnceCell::new(),
+            #[cfg(feature = "std")]
+            send_signal_tx: OnceCell::new(),
+            #[cfg(feature = "std")]
+            self_any_ref: OnceCell::new(),
+            timers: OnceCell::new(),
+            children: OnceCell::new(),
+            links: OnceCell::new(),
+            passivate_hook,
+        }
+    }
+}
+
 /// Per-actor execution context passed to lifecycle and message handlers.
 pub struct ActorContext<A: Actor> {
     id: ActorId,
     incarnation: Incarnation,
-    stop_request: StopRequest,
-    stash: StashBuffer<A::Msg>,
-    signal_tx: SignalSender,
-    send_signal_tx: Option<SendSignalSender>,
-    self_local: Option<LocalRef<A::Msg>>,
-    self_any_ref: Option<Arc<dyn Any + Send + Sync>>,
-    self_msg_tx: Rc<dyn SelfMsgSender<A::Msg>>,
+    backing: SelfMailboxBacking<A::Msg>,
     runtime: RuntimeHandle,
     boundary: Rc<dyn PollBoundary>,
-    passivate_hook: Option<Rc<dyn Fn()>>,
     services: ShardServices,
-    timers: OnceCell<Rc<RefCell<TimerRegistry>>>,
-    children: OnceCell<Rc<RefCell<ChildRegistry>>>,
-    links: OnceCell<Rc<RefCell<LinkRegistry>>>,
+    stash: Option<Box<StashBuffer<A::Msg>>>,
+    cold: OnceCell<Box<ActorContextCold<A::Msg>>>,
+    stash_capacity: u32,
+    span_seq: u64,
+    trace_context: Option<TraceContext>,
+    stop_request: StopRequest,
     trap_exit: bool,
     cleanup_on_drop: bool,
-    trace_context: Option<TraceContext>,
-    span_seq: u64,
 }
 
 impl<A: Actor> Drop for ActorContext<A> {
@@ -320,13 +371,16 @@ impl<A: Actor> Drop for ActorContext<A> {
         if !self.cleanup_on_drop {
             return;
         }
-        if let Some(timers) = self.timers.take() {
+        let Some(cold) = self.cold.get_mut() else {
+            return;
+        };
+        if let Some(timers) = cold.timers.take() {
             cancel_all_timers(&timers);
         }
-        if let Some(children) = self.children.take() {
+        if let Some(children) = cold.children.take() {
             children.borrow().kill_all();
         }
-        if let Some(links) = self.links.take() {
+        if let Some(links) = cold.links.take() {
             fire_links_and_clear(
                 &links,
                 DownEvent {
@@ -344,7 +398,7 @@ impl<A: Actor> fmt::Debug for ActorContext<A> {
         f.debug_struct("ActorContext")
             .field("id", &self.id)
             .field("incarnation", &self.incarnation)
-            .field("stash_len", &self.stash.len())
+            .field("stash_len", &self.stash_len())
             .field("children", &self.child_count())
             .field("links", &self.link_count())
             .field("trap_exit", &self.trap_exit)
@@ -355,42 +409,91 @@ impl<A: Actor> fmt::Debug for ActorContext<A> {
 
 impl<A: Actor> ActorContext<A> {
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
+    pub(crate) fn from_mailbox<Rx: MailboxReceiver<A::Msg>>(
         id: ActorId,
         incarnation: Incarnation,
         stash_capacity: usize,
-        signal_tx: SignalSender,
-        send_signal_tx: Option<SendSignalSender>,
+        rx: &Rx,
+        signal_tx: Option<SignalSender>,
         self_local: Option<LocalRef<A::Msg>>,
-        self_any_ref: Option<Arc<dyn Any + Send + Sync>>,
-        self_msg_tx: Rc<dyn SelfMsgSender<A::Msg>>,
         runtime: RuntimeHandle,
         boundary: Rc<dyn PollBoundary>,
         passivate_hook: Option<Rc<dyn Fn()>>,
         services: ShardServices,
     ) -> Self {
+        let (backing, init_signal_tx) = if let Some(local_ref) = self_local {
+            (SelfMailboxBacking::Local(local_ref), signal_tx)
+        } else {
+            #[cfg(feature = "std")]
+            if let Some((tx, to_any, to_send_signal)) = rx.self_shared_tx_erased() {
+                (
+                    SelfMailboxBacking::Shared {
+                        tx,
+                        ops: SharedSelfOps {
+                            to_any,
+                            to_send_signal,
+                        },
+                    },
+                    signal_tx,
+                )
+            } else {
+                let sig = Some(signal_tx.unwrap_or_else(|| Rc::new(|_| {})));
+                (
+                    SelfMailboxBacking::Custom(Box::new(CustomSelfBacking {
+                        self_local: None,
+                        self_any_ref: rx.self_any_ref(),
+                        send_signal_tx: rx.send_signal_sender(),
+                        self_msg_tx: rx.self_sender(),
+                    })),
+                    sig,
+                )
+            }
+            #[cfg(not(feature = "std"))]
+            {
+                let sig = Some(signal_tx.unwrap_or_else(|| Rc::new(|_| {})));
+                (
+                    SelfMailboxBacking::Custom(Box::new(CustomSelfBacking {
+                        self_local: None,
+                        self_any_ref: rx.self_any_ref(),
+                        send_signal_tx: rx.send_signal_sender(),
+                        self_msg_tx: rx.self_sender(),
+                    })),
+                    sig,
+                )
+            }
+        };
+
+        let cold = if init_signal_tx.is_some() || passivate_hook.is_some() {
+            OnceCell::from(Box::new(ActorContextCold::new(
+                init_signal_tx,
+                passivate_hook,
+            )))
+        } else {
+            OnceCell::new()
+        };
+
         Self {
             id,
             incarnation,
-            stop_request: StopRequest::None,
-            stash: StashBuffer::new(stash_capacity),
-            signal_tx,
-            send_signal_tx,
-            self_local,
-            self_any_ref,
-            self_msg_tx,
+            backing,
             runtime,
             boundary,
-            passivate_hook,
             services,
-            timers: OnceCell::new(),
-            children: OnceCell::new(),
-            links: OnceCell::new(),
+            stash: None,
+            cold,
+            stash_capacity: stash_capacity.min(u32::MAX as usize) as u32,
+            span_seq: 0,
+            trace_context: None,
+            stop_request: StopRequest::None,
             trap_exit: false,
             cleanup_on_drop: true,
-            trace_context: None,
-            span_seq: 0,
         }
+    }
+
+    #[inline]
+    fn cold_cell(&self) -> &ActorContextCold<A::Msg> {
+        self.cold
+            .get_or_init(|| Box::new(ActorContextCold::new(None, None)))
     }
 
     #[inline]
@@ -400,19 +503,22 @@ impl<A: Actor> ActorContext<A> {
 
     #[inline]
     fn timers_cell(&self) -> &Rc<RefCell<TimerRegistry>> {
-        self.timers
+        self.cold_cell()
+            .timers
             .get_or_init(|| Rc::new(RefCell::new(TimerRegistry::default())))
     }
 
     #[inline]
     fn children_cell(&self) -> &Rc<RefCell<ChildRegistry>> {
-        self.children
+        self.cold_cell()
+            .children
             .get_or_init(|| Rc::new(RefCell::new(ChildRegistry::default())))
     }
 
     #[inline]
     fn links_cell(&self) -> &Rc<RefCell<LinkRegistry>> {
-        self.links
+        self.cold_cell()
+            .links
             .get_or_init(|| Rc::new(RefCell::new(LinkRegistry::default())))
     }
 
@@ -522,10 +628,18 @@ impl<A: Actor> ActorContext<A> {
     /// into `Passivating` (buffering any newly arriving messages) and drain queued
     /// messages before stopping. Outside a region, it stops gracefully.
     pub fn passivate(&mut self) {
-        if let Some(hook) = &self.passivate_hook {
-            hook();
-        } else {
+        if !self.try_fire_passivate_hook() {
             self.stop_request = StopRequest::Passivate;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn try_fire_passivate_hook(&self) -> bool {
+        if let Some(hook) = self.cold.get().and_then(|c| c.passivate_hook.as_ref()) {
+            hook();
+            true
+        } else {
+            false
         }
     }
 
@@ -542,30 +656,60 @@ impl<A: Actor> ActorContext<A> {
     /// preserving the active W3C [`TraceContext`].
     #[inline]
     pub fn stash(&mut self, msg: A::Msg) -> Result<(), A::Msg> {
-        self.stash.stash_with_trace(msg, self.trace_context)
+        let cap = self.stash_capacity as usize;
+        let trace = self.trace_context;
+        let stash = self
+            .stash
+            .get_or_insert_with(|| Box::new(StashBuffer::new(cap)));
+        stash.stash_with_trace(msg, trace)
     }
 
     /// Moves all stashed messages ahead of newer mailbox messages for FIFO replay.
     #[inline]
     pub fn unstash_all(&mut self) {
-        self.stash.unstash_all();
+        if let Some(stash) = self.stash.as_mut() {
+            stash.unstash_all();
+        }
     }
 
     /// Returns the number of currently stashed messages.
     #[inline]
     pub fn stash_len(&self) -> usize {
-        self.stash.len()
+        self.stash.as_ref().map_or(0, |s| s.len())
     }
 
     #[inline]
-    pub(crate) fn stash_mut(&mut self) -> &mut StashBuffer<A::Msg> {
-        &mut self.stash
+    pub(crate) fn has_replay(&self) -> bool {
+        self.stash.as_ref().is_some_and(|s| s.replay_len() > 0)
+    }
+
+    #[inline]
+    pub(crate) fn replay_len(&self) -> usize {
+        self.stash.as_ref().map_or(0, |s| s.replay_len())
+    }
+
+    #[inline]
+    pub(crate) fn pop_replay_traced(&mut self) -> Option<(A::Msg, Option<TraceContext>)> {
+        self.stash.as_mut()?.pop_replay_traced()
+    }
+
+    #[inline]
+    pub(crate) fn drain_stash_all(&mut self) {
+        if let Some(stash) = self.stash.as_mut() {
+            let dropped = stash.drain_all();
+            drop(dropped);
+        }
     }
 
     /// Returns this actor's [`LocalRef`] if it is backed by a local mailbox.
     #[inline]
     pub fn self_local_ref(&self) -> Option<&LocalRef<A::Msg>> {
-        self.self_local.as_ref()
+        match &self.backing {
+            SelfMailboxBacking::Local(r) => Some(r),
+            #[cfg(feature = "std")]
+            SelfMailboxBacking::Shared { .. } => None,
+            SelfMailboxBacking::Custom(c) => c.self_local.as_ref(),
+        }
     }
 
     /// Returns the opaque type-erased cross-core self handle if backed by a cross-shard mailbox.
@@ -574,7 +718,16 @@ impl<A: Actor> ActorContext<A> {
     /// `feature = "std"`) into their cross-shard `ActorRef<A::Msg>`.
     #[inline]
     pub fn self_any_ref(&self) -> Option<&Arc<dyn Any + Send + Sync>> {
-        self.self_any_ref.as_ref()
+        match &self.backing {
+            SelfMailboxBacking::Local(_) => None,
+            #[cfg(feature = "std")]
+            SelfMailboxBacking::Shared { tx, ops } => Some(
+                self.cold_cell()
+                    .self_any_ref
+                    .get_or_init(|| (ops.to_any)(tx)),
+            ),
+            SelfMailboxBacking::Custom(c) => c.self_any_ref.as_ref(),
+        }
     }
 
     /// Returns this actor's cross-shard [`SharedMailboxTx`](crate::mailbox::SharedMailboxTx)
@@ -585,14 +738,31 @@ impl<A: Actor> ActorContext<A> {
     where
         A::Msg: Send,
     {
-        self.self_any_ref()?
-            .downcast_ref::<crate::mailbox::SharedMailboxTx<A::Msg>>()
-            .cloned()
+        match &self.backing {
+            SelfMailboxBacking::Shared { tx, .. } => Some(tx.clone()),
+            SelfMailboxBacking::Local(_) => None,
+            SelfMailboxBacking::Custom(c) => c
+                .self_any_ref
+                .as_ref()?
+                .downcast_ref::<crate::mailbox::SharedMailboxTx<A::Msg>>()
+                .cloned(),
+        }
     }
 
     #[inline]
     pub(crate) fn self_msg_sender(&self) -> &Rc<dyn SelfMsgSender<A::Msg>> {
-        &self.self_msg_tx
+        match &self.backing {
+            SelfMailboxBacking::Custom(c) => &c.self_msg_tx,
+            SelfMailboxBacking::Local(r) => self
+                .cold_cell()
+                .self_msg_tx
+                .get_or_init(|| Rc::new(r.clone())),
+            #[cfg(feature = "std")]
+            SelfMailboxBacking::Shared { tx, .. } => self
+                .cold_cell()
+                .self_msg_tx
+                .get_or_init(|| Rc::new(tx.clone())),
+        }
     }
 
     #[inline]
@@ -603,13 +773,39 @@ impl<A: Actor> ActorContext<A> {
     /// Returns the intra-core control-lane [`SignalSender`] for this actor.
     #[inline]
     pub fn signal_sender(&self) -> &SignalSender {
-        &self.signal_tx
+        self.cold_cell().signal_tx.get_or_init(|| match &self.backing {
+            SelfMailboxBacking::Local(r) => {
+                let r = r.clone();
+                Rc::new(move |sig| {
+                    let _ = r.send_system(sig);
+                })
+            }
+            #[cfg(feature = "std")]
+            SelfMailboxBacking::Shared { tx, .. } => {
+                let tx = tx.clone();
+                Rc::new(move |sig| {
+                    let _ = tx.send_system(sig);
+                })
+            }
+            SelfMailboxBacking::Custom(_) => {
+                unreachable!("custom mailbox backing always initializes signal_tx")
+            }
+        })
     }
 
     /// Returns a `Send + Sync` control-lane sender if this actor uses a cross-core mailbox.
     #[inline]
     pub fn send_signal_sender(&self) -> Option<&SendSignalSender> {
-        self.send_signal_tx.as_ref()
+        match &self.backing {
+            SelfMailboxBacking::Local(_) => None,
+            #[cfg(feature = "std")]
+            SelfMailboxBacking::Shared { tx, ops } => Some(
+                self.cold_cell()
+                    .send_signal_tx
+                    .get_or_init(|| (ops.to_send_signal)(tx)),
+            ),
+            SelfMailboxBacking::Custom(c) => c.send_signal_tx.as_ref(),
+        }
     }
 
     /// Spawns a lightweight background task on this actor's shard runtime that is
@@ -634,7 +830,7 @@ impl<A: Actor> ActorContext<A> {
     {
         pipe_to_self_opt_on(
             &self.runtime,
-            &self.self_msg_tx,
+            self.self_msg_sender(),
             self.timers_cell(),
             None,
             self.trace_context,
@@ -652,7 +848,7 @@ impl<A: Actor> ActorContext<A> {
     {
         pipe_to_self_opt_on(
             &self.runtime,
-            &self.self_msg_tx,
+            self.self_msg_sender(),
             self.timers_cell(),
             None,
             self.trace_context,
@@ -676,7 +872,7 @@ impl<A: Actor> ActorContext<A> {
     {
         pipe_to_self_opt_on(
             &self.runtime,
-            &self.self_msg_tx,
+            self.self_msg_sender(),
             self.timers_cell(),
             Some(key.into()),
             self.trace_context,
@@ -700,7 +896,7 @@ impl<A: Actor> ActorContext<A> {
     {
         pipe_to_self_opt_on(
             &self.runtime,
-            &self.self_msg_tx,
+            self.self_msg_sender(),
             self.timers_cell(),
             Some(key.into()),
             self.trace_context,
@@ -716,7 +912,7 @@ impl<A: Actor> ActorContext<A> {
     pub fn schedule_once(&mut self, delay: Duration, msg: A::Msg) -> TimerHandle {
         schedule_once_on(
             &self.runtime,
-            &self.self_msg_tx,
+            self.self_msg_sender(),
             self.timers_cell(),
             None,
             delay,
@@ -734,7 +930,7 @@ impl<A: Actor> ActorContext<A> {
     ) -> TimerHandle {
         schedule_once_on(
             &self.runtime,
-            &self.self_msg_tx,
+            self.self_msg_sender(),
             self.timers_cell(),
             Some(key.into()),
             delay,
@@ -753,7 +949,7 @@ impl<A: Actor> ActorContext<A> {
     {
         schedule_interval_on(
             &self.runtime,
-            &self.self_msg_tx,
+            self.self_msg_sender(),
             self.timers_cell(),
             None,
             interval,
@@ -774,7 +970,7 @@ impl<A: Actor> ActorContext<A> {
     {
         schedule_interval_on(
             &self.runtime,
-            &self.self_msg_tx,
+            self.self_msg_sender(),
             self.timers_cell(),
             Some(key.into()),
             interval,
@@ -792,7 +988,7 @@ impl<A: Actor> ActorContext<A> {
     ) -> TimerHandle {
         schedule_signal_timer_on(
             &self.runtime,
-            &self.signal_tx,
+            self.signal_sender(),
             self.timers_cell(),
             Some(key.into()),
             delay,
@@ -803,7 +999,7 @@ impl<A: Actor> ActorContext<A> {
     /// Cancels the keyed timer or keyed piped task registered under `key`, returning
     /// `true` if an active entry was found and cancelled.
     pub fn cancel_timer_key(&mut self, key: &str) -> bool {
-        match self.timers.get() {
+        match self.cold.get().and_then(|c| c.timers.get()) {
             Some(timers) => cancel_timer_key_on(timers, key),
             None => false,
         }
@@ -812,16 +1008,18 @@ impl<A: Actor> ActorContext<A> {
     /// Returns `true` if a keyed timer or keyed piped task under `key` is currently active.
     #[inline]
     pub fn is_timer_key_active(&self, key: &str) -> bool {
-        self.timers
+        self.cold
             .get()
+            .and_then(|c| c.timers.get())
             .is_some_and(|t| t.borrow().is_key_active(key))
     }
 
     /// Returns the number of currently active (non-cancelled, non-finished) timers.
     #[inline]
     pub fn active_timer_count(&self) -> usize {
-        self.timers
+        self.cold
             .get()
+            .and_then(|c| c.timers.get())
             .map_or(0, |t| t.borrow().active_count())
     }
 
@@ -845,19 +1043,16 @@ impl<A: Actor> ActorContext<A> {
     {
         let child_id = self.runtime.next_actor_id();
         let (tx, rx) = local_mailbox::<C::Msg>(child_id, config.mailbox);
-        let child_ref = LocalRef::new(tx.clone());
+        let child_ref = LocalRef::new(tx);
 
         let stop_ref = child_ref.clone();
         let kill_ref = child_ref.clone();
-        let signal_tx: SignalSender = Rc::new(move |sig| {
-            let _ = tx.send_system(sig);
-        });
 
-        self.spawn_child_with_mailbox(
+        self.spawn_child_with_mailbox_opt(
             child_id,
             config,
             rx,
-            signal_tx,
+            None,
             Some(child_ref.clone()),
             Box::new(move || {
                 let _ = stop_ref.drain_and_stop();
@@ -898,6 +1093,34 @@ impl<A: Actor> ActorContext<A> {
         F: FnMut() -> C + 'static,
         Rx: MailboxReceiver<C::Msg> + 'static,
     {
+        self.spawn_child_with_mailbox_opt(
+            child_id,
+            config,
+            rx,
+            Some(signal_tx),
+            self_local,
+            drain_stop,
+            kill,
+            factory,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_child_with_mailbox_opt<C, F, Rx>(
+        &mut self,
+        child_id: ActorId,
+        config: ActorConfig,
+        rx: Rx,
+        signal_tx: Option<SignalSender>,
+        self_local: Option<LocalRef<C::Msg>>,
+        drain_stop: Box<dyn Fn()>,
+        kill: Box<dyn Fn()>,
+        factory: F,
+    ) where
+        C: Actor,
+        F: FnMut() -> C + 'static,
+        Rx: MailboxReceiver<C::Msg> + 'static,
+    {
         let children = self.children_cell();
         children
             .borrow_mut()
@@ -912,7 +1135,9 @@ impl<A: Actor> ActorContext<A> {
         });
 
         let runtime = self.runtime.clone();
+        let runtime_handle = self.runtime.clone();
         let boundary = Rc::clone(&self.boundary);
+        let dyn_boundary = Rc::clone(&self.boundary);
         let hooks = RunnerHooks {
             on_passivate: None,
             on_exit: Some(on_exit),
@@ -922,7 +1147,7 @@ impl<A: Actor> ActorContext<A> {
 
         let spawn_rt = runtime.clone();
         spawn_rt.spawn_local(async move {
-            let _ = run_actor(
+            let _ = run_actor_with_handles(
                 child_id,
                 factory,
                 rx,
@@ -931,6 +1156,8 @@ impl<A: Actor> ActorContext<A> {
                 config,
                 runtime,
                 boundary,
+                runtime_handle,
+                dyn_boundary,
                 hooks,
             )
             .await;
@@ -940,21 +1167,25 @@ impl<A: Actor> ActorContext<A> {
     /// Returns the number of currently live child actors spawned by this actor.
     #[inline]
     pub fn child_count(&self) -> usize {
-        self.children.get().map_or(0, |c| c.borrow().len())
+        self.cold
+            .get()
+            .and_then(|c| c.children.get())
+            .map_or(0, |c| c.borrow().len())
     }
 
     /// Returns the [`ActorId`]s of all currently live child actors spawned by this actor.
     #[inline]
     pub fn child_ids(&self) -> Vec<ActorId> {
-        self.children
+        self.cold
             .get()
+            .and_then(|c| c.children.get())
             .map_or_else(Vec::new, |c| c.borrow().ids())
     }
 
     /// Monitors `target`, delivering [`Signal::Down`] to this actor's [`Actor::on_signal`]
     /// when `target` terminates (or immediately if `target` is already closed).
     pub fn watch_local<M>(&self, target: &LocalRef<M>) -> WatcherId {
-        let tx = Rc::clone(&self.signal_tx);
+        let tx = Rc::clone(self.signal_sender());
         target.watch_with(Box::new(move |event| {
             tx(SystemSignal::Down(event));
         }))
@@ -971,7 +1202,7 @@ impl<A: Actor> ActorContext<A> {
     /// the peer fails with [`ExitReason::LinkedExit`]. If the peer enables
     /// [`Self::set_trap_exit`], it receives [`Signal::Exit`] in [`Actor::on_signal`].
     pub fn link_local<M: 'static>(&mut self, target: &LocalRef<M>) -> LinkHandle {
-        let tx = Rc::clone(&self.signal_tx);
+        let tx = Rc::clone(self.signal_sender());
         let watcher_id = target.watch_with(Box::new(move |event| {
             tx(SystemSignal::Exit(event));
         }));
@@ -1000,7 +1231,11 @@ impl<A: Actor> ActorContext<A> {
 
     /// Removes a previously established bidirectional link cleanly.
     pub fn unlink(&mut self, handle: LinkHandle) -> bool {
-        let removed = self.links.get().and_then(|l| l.borrow_mut().remove(handle));
+        let removed = self
+            .cold
+            .get()
+            .and_then(|c| c.links.get())
+            .and_then(|l| l.borrow_mut().remove(handle));
         if let Some(entry) = removed {
             (entry.unwatch_peer)();
             true
@@ -1012,7 +1247,10 @@ impl<A: Actor> ActorContext<A> {
     /// Returns the number of active bidirectional links held by this actor.
     #[inline]
     pub fn link_count(&self) -> usize {
-        self.links.get().map_or(0, |l| l.borrow().len())
+        self.cold
+            .get()
+            .and_then(|c| c.links.get())
+            .map_or(0, |l| l.borrow().len())
     }
 
     pub(crate) fn timers_handle(&self) -> Rc<RefCell<TimerRegistry>> {
@@ -1020,7 +1258,7 @@ impl<A: Actor> ActorContext<A> {
     }
 
     pub(crate) fn notify_links_and_clear(&self, reason: ExitReason) {
-        if let Some(links) = self.links.get() {
+        if let Some(links) = self.cold.get().and_then(|c| c.links.get()) {
             fire_links_and_clear(
                 links,
                 DownEvent {
@@ -1033,25 +1271,25 @@ impl<A: Actor> ActorContext<A> {
     }
 
     pub(crate) fn cancel_all_timers(&self) {
-        if let Some(timers) = self.timers.get() {
+        if let Some(timers) = self.cold.get().and_then(|c| c.timers.get()) {
             cancel_all_timers(timers);
         }
     }
 
     pub(crate) fn drain_stop_all_children(&self) {
-        if let Some(children) = self.children.get() {
+        if let Some(children) = self.cold.get().and_then(|c| c.children.get()) {
             children.borrow().drain_stop_all();
         }
     }
 
     pub(crate) fn kill_all_children(&self) {
-        if let Some(children) = self.children.get() {
+        if let Some(children) = self.cold.get().and_then(|c| c.children.get()) {
             children.borrow().kill_all();
         }
     }
 
     pub(crate) async fn wait_all_children_stopped(&self) {
-        let Some(children) = self.children.get() else {
+        let Some(children) = self.cold.get().and_then(|c| c.children.get()) else {
             return;
         };
         poll_fn(|cx| {

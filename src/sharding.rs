@@ -29,7 +29,7 @@ use crate::{
     },
     refs::{LocalRef, RegionTarget, TimedRegionTarget},
     reply::{ReplyChannel, ReplyTo},
-    runner::{PollBoundary, RunnerHooks, run_actor_with_handles},
+    runner::{PollBoundary, RunnerHooks, run_actor_with_guard},
     runtime::{ActorRuntime, RuntimeHandle, timeout},
     supervision::{ActorConfig, SupervisionStrategy},
     trace::{TraceContext, current_trace_context},
@@ -39,6 +39,15 @@ use crate::{
 pub trait Partitioner<Id>: Clone + 'static {
     /// Computes the owning shard for `id` given `num_shards` (`>= 1`).
     fn shard_for(&self, id: &Id, num_shards: usize) -> ShardId;
+
+    /// Computes the owning shard alongside an optional 64-bit routing hash for `id`.
+    ///
+    /// Hash-based partitioners (such as [`HashPartitioner`]) override this to return
+    /// `Some(hash)`, enabling O(1) hash-indexed route caches without re-hashing `id`.
+    #[inline]
+    fn shard_and_hash(&self, id: &Id, num_shards: usize) -> (ShardId, Option<u64>) {
+        (self.shard_for(id, num_shards), None)
+    }
 }
 
 /// Deterministic 64-bit FNV-1a hasher ensuring identical shard routing across
@@ -77,10 +86,21 @@ pub struct HashPartitioner;
 impl<Id: Hash> Partitioner<Id> for HashPartitioner {
     #[inline]
     fn shard_for(&self, id: &Id, num_shards: usize) -> ShardId {
+        self.shard_and_hash(id, num_shards).0
+    }
+
+    #[inline]
+    fn shard_and_hash(&self, id: &Id, num_shards: usize) -> (ShardId, Option<u64>) {
         assert!(num_shards > 0, "num_shards must be at least 1");
         let mut hasher = Fnv1aHasher::new();
         id.hash(&mut hasher);
-        ShardId((hasher.finish() as usize % num_shards) as u16)
+        let h = hasher.finish();
+        let idx = if num_shards.is_power_of_two() {
+            (h as usize) & (num_shards - 1)
+        } else {
+            (h as usize) % num_shards
+        };
+        (ShardId(idx as u16), Some(h))
     }
 }
 
@@ -1002,9 +1022,7 @@ where
     let runtime_handle = inner.runtime_handle.clone();
     let dyn_boundary = Rc::clone(&inner.dyn_boundary);
 
-    let signal_tx: crate::actor::SignalSender = Rc::new(move |sig| {
-        let _ = tx.send_system(sig);
-    });
+    drop(tx);
 
     let region_for_factory = Rc::clone(region_rc);
     let id_for_factory = entity_id.clone();
@@ -1080,22 +1098,21 @@ where
 
     let self_local = Some(addr.clone());
     let rt_spawn = runtime.clone();
-    rt_spawn.spawn_local(async move {
-        let _ = run_actor_with_handles(
-            actor_id,
-            factory,
-            rx,
-            signal_tx,
-            self_local,
-            actor_config,
-            runtime,
-            boundary,
-            runtime_handle,
-            dyn_boundary,
-            hooks,
-        )
-        .await;
-    });
+    rt_spawn.spawn_local(run_actor_with_guard(
+        actor_id,
+        factory,
+        rx,
+        None,
+        self_local,
+        actor_config,
+        runtime,
+        boundary,
+        runtime_handle,
+        dyn_boundary,
+        hooks,
+        (),
+        |_, _| {},
+    ));
 
     (addr, victims)
 }

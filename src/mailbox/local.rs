@@ -2,7 +2,7 @@
 
 use alloc::{boxed::Box, collections::VecDeque, rc::Rc, vec::Vec};
 use core::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     fmt,
     future::Future,
     pin::Pin,
@@ -14,7 +14,8 @@ use crate::{
     id::{ActorId, Incarnation, WatcherId},
     mailbox::{
         DeadLetterHook, DownEvent, MailboxConfig, MailboxItem, MailboxMetrics, MailboxReceiver,
-        MessagePriority, OverflowPolicy, SelfMsgSender, SystemSignal,
+        MailboxRecvItem, MessagePriority, OverflowPolicy, SelfMsgSender, SystemSignal,
+        TrackedMailbox,
     },
     observer::{ActorSysStatus, MAX_PENDING_SYS_QUERIES},
     reply::ReplyTo,
@@ -59,77 +60,311 @@ struct LocalTraceLanes {
     low: VecDeque<Option<TraceContext>>,
 }
 
-struct LocalMailboxState<M> {
-    actor_id: ActorId,
-    config: MailboxConfig,
-    capacity: usize,
-    system_queue: VecDeque<SystemSignal>,
-    user_queue: VecDeque<M>,
+const FLAG_DRAINING: u8 = 1 << 0;
+const FLAG_KILLED: u8 = 1 << 1;
+const FLAG_CLOSED: u8 = 1 << 2;
+const FLAG_HAS_PRIORITY: u8 = 1 << 3;
+const FLAG_HAS_TRACES: u8 = 1 << 4;
+const FLAG_DROP_OLDEST: u8 = 1 << 5;
+const CLOSED_REASON_SHIFT: u8 = 6;
+const CLOSED_REASON_MASK: u8 = 0b11 << CLOSED_REASON_SHIFT;
+const CLOSED_NORMAL: u8 = 0b01 << CLOSED_REASON_SHIFT;
+const CLOSED_PASSIVATED: u8 = 0b10 << CLOSED_REASON_SHIFT;
+const CLOSED_KILLED: u8 = 0b11 << CLOSED_REASON_SHIFT;
+
+const CTRL_NONE: u8 = 0;
+const CTRL_STOP: u8 = 1;
+const CTRL_DRAIN_AND_STOP: u8 = 2;
+const CTRL_PASSIVATE: u8 = 3;
+const CTRL_KILL: u8 = 4;
+const CTRL_INSPECT: u8 = 5;
+const CTRL_QUEUED: u8 = 6;
+
+#[inline]
+const fn simple_ctrl_code(signal: &SystemSignal) -> u8 {
+    match signal {
+        SystemSignal::Stop => CTRL_STOP,
+        SystemSignal::DrainAndStop => CTRL_DRAIN_AND_STOP,
+        SystemSignal::Passivate => CTRL_PASSIVATE,
+        SystemSignal::Kill => CTRL_KILL,
+        SystemSignal::Inspect => CTRL_INSPECT,
+        SystemSignal::Down(_) | SystemSignal::Exit(_) | SystemSignal::Timer(_) => CTRL_NONE,
+    }
+}
+
+#[inline]
+fn decode_simple_ctrl(code: u8) -> SystemSignal {
+    match code {
+        CTRL_STOP => SystemSignal::Stop,
+        CTRL_DRAIN_AND_STOP => SystemSignal::DrainAndStop,
+        CTRL_PASSIVATE => SystemSignal::Passivate,
+        CTRL_KILL => SystemSignal::Kill,
+        CTRL_INSPECT => SystemSignal::Inspect,
+        _ => unreachable!("invalid inline control signal code"),
+    }
+}
+
+struct LocalMailboxCold<M> {
     priority: Option<Box<LocalPriorityLanes<M>>>,
     traces: Option<Box<LocalTraceLanes>>,
+    system_queue: VecDeque<SystemSignal>,
+    send_waiters: VecDeque<SendWaiter>,
     sys_queries: VecDeque<ReplyTo<ActorSysStatus>>,
     inspect_queued: bool,
-    send_waiters: VecDeque<SendWaiter>,
-    recv_waker: Option<RecvWaker>,
     kill_waker: Option<RecvWaker>,
     watchers: Vec<WatcherEntry>,
-    next_waiter_id: u64,
-    next_watcher_id: u64,
-    draining: bool,
-    killed: bool,
     closed: Option<(Incarnation, ExitReason)>,
-    enqueued_total: u64,
     dropped_total: u64,
+    next_watcher_id: u64,
+}
+
+impl<M> LocalMailboxCold<M> {
+    fn new(priority: Option<Box<LocalPriorityLanes<M>>>) -> Self {
+        Self {
+            priority,
+            traces: None,
+            system_queue: VecDeque::new(),
+            send_waiters: VecDeque::new(),
+            sys_queries: VecDeque::new(),
+            inspect_queued: false,
+            kill_waker: None,
+            watchers: Vec::new(),
+            closed: None,
+            dropped_total: 0,
+            next_watcher_id: 1,
+        }
+    }
+}
+
+struct LocalMailboxState<M> {
+    user_queue: VecDeque<M>,
+    recv_waker: Option<RecvWaker>,
+    capacity: usize,
+    enqueued_total: u64,
     high_water_mark: usize,
+    shrink_threshold: usize,
+    next_waiter_id: u64,
+    cold: Option<Box<LocalMailboxCold<M>>>,
+    flags: u8,
+    pending_ctrl: u8,
+    has_send_waiters: bool,
+}
+
+struct LocalMailboxInner<M> {
+    actor_id: ActorId,
     dead_letter: Option<DeadLetterHook>,
+    state: RefCell<LocalMailboxState<M>>,
 }
 
 impl<M> LocalMailboxState<M> {
-    fn new(
-        actor_id: ActorId,
-        config: MailboxConfig,
-        dead_letter: Option<DeadLetterHook>,
-        priority: Option<Box<LocalPriorityLanes<M>>>,
-    ) -> Self {
+    fn new(config: MailboxConfig, priority: Option<Box<LocalPriorityLanes<M>>>) -> Self {
         let capacity = config.effective_capacity();
+        let mut flags = 0u8;
+        if config.overflow == OverflowPolicy::DropOldest {
+            flags |= FLAG_DROP_OLDEST;
+        }
+        let cold = if priority.is_some() {
+            flags |= FLAG_HAS_PRIORITY;
+            Some(Box::new(LocalMailboxCold::new(priority)))
+        } else {
+            None
+        };
         Self {
-            actor_id,
-            config,
-            capacity,
-            system_queue: VecDeque::new(),
             user_queue: VecDeque::new(),
-            priority,
-            traces: None,
-            sys_queries: VecDeque::new(),
-            inspect_queued: false,
-            send_waiters: VecDeque::new(),
             recv_waker: None,
-            kill_waker: None,
-            watchers: Vec::new(),
-            next_waiter_id: 1,
-            next_watcher_id: 1,
-            draining: false,
-            killed: false,
-            closed: None,
+            capacity,
             enqueued_total: 0,
-            dropped_total: 0,
             high_water_mark: 0,
-            dead_letter,
+            shrink_threshold: config.shrink_threshold.unwrap_or(usize::MAX),
+            next_waiter_id: 1,
+            cold,
+            flags,
+            pending_ctrl: CTRL_NONE,
+            has_send_waiters: false,
         }
     }
 
     #[inline]
+    fn cold_mut(&mut self) -> &mut LocalMailboxCold<M> {
+        self.cold
+            .get_or_insert_with(|| Box::new(LocalMailboxCold::new(None)))
+    }
+
+    #[inline]
+    fn is_closed(&self) -> bool {
+        (self.flags & FLAG_CLOSED) != 0
+    }
+
+    #[inline]
+    fn is_draining(&self) -> bool {
+        (self.flags & FLAG_DRAINING) != 0
+    }
+
+    #[inline]
+    fn is_killed(&self) -> bool {
+        (self.flags & FLAG_KILLED) != 0
+    }
+
+    #[inline]
+    fn has_priority(&self) -> bool {
+        (self.flags & FLAG_HAS_PRIORITY) != 0
+    }
+
+    #[inline]
+    fn has_traces(&self) -> bool {
+        (self.flags & FLAG_HAS_TRACES) != 0
+    }
+
+    #[inline]
+    fn is_drop_oldest(&self) -> bool {
+        (self.flags & FLAG_DROP_OLDEST) != 0
+    }
+
+    #[inline]
     fn is_accepting_user(&self) -> bool {
-        self.closed.is_none() && !self.draining
+        (self.flags & (FLAG_CLOSED | FLAG_DRAINING)) == 0
     }
 
     #[inline]
     fn total_user_len(&self) -> usize {
+        if !self.has_priority() {
+            return self.user_queue.len();
+        }
         self.user_queue.len()
             + self
-                .priority
+                .cold
                 .as_ref()
+                .and_then(|c| c.priority.as_ref())
                 .map_or(0, |p| p.high.len() + p.low.len())
+    }
+
+    #[inline]
+    fn has_system(&self) -> bool {
+        self.pending_ctrl != CTRL_NONE
+    }
+
+    fn system_len(&self) -> usize {
+        match self.pending_ctrl {
+            CTRL_NONE => 0,
+            CTRL_QUEUED => self.cold.as_ref().map_or(0, |c| c.system_queue.len()),
+            _ => 1,
+        }
+    }
+
+    fn enqueue_system_signal(&mut self, signal: SystemSignal) {
+        if self.pending_ctrl == CTRL_NONE {
+            let code = simple_ctrl_code(&signal);
+            if code != CTRL_NONE {
+                self.pending_ctrl = code;
+                return;
+            }
+            self.cold_mut().system_queue.push_back(signal);
+            self.pending_ctrl = CTRL_QUEUED;
+        } else if self.pending_ctrl == CTRL_QUEUED {
+            self.cold_mut().system_queue.push_back(signal);
+        } else {
+            let first = decode_simple_ctrl(self.pending_ctrl);
+            let cold = self.cold_mut();
+            cold.system_queue.push_back(first);
+            cold.system_queue.push_back(signal);
+            self.pending_ctrl = CTRL_QUEUED;
+        }
+    }
+
+    fn clear_system(&mut self) {
+        if self.pending_ctrl == CTRL_QUEUED
+            && let Some(cold) = &mut self.cold
+        {
+            cold.system_queue.clear();
+        }
+        self.pending_ctrl = CTRL_NONE;
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn update_or_push_send_waiter(&mut self, id: u64, waker: &Waker) {
+        let cold = self.cold_mut();
+        if let Some(entry) = cold.send_waiters.iter_mut().find(|w| w.id == id) {
+            if !entry.waker.will_wake(waker) {
+                entry.waker = waker.clone();
+            }
+        } else {
+            cold.send_waiters.push_back(SendWaiter {
+                id,
+                waker: waker.clone(),
+            });
+        }
+        self.has_send_waiters = true;
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_new_send_waiter(&mut self, waker: &Waker) -> u64 {
+        let id = self.alloc_waiter_id();
+        self.cold_mut().send_waiters.push_back(SendWaiter {
+            id,
+            waker: waker.clone(),
+        });
+        self.has_send_waiters = true;
+        id
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn remove_send_waiter(&mut self, id: u64) -> bool {
+        if !self.has_send_waiters {
+            return false;
+        }
+        let Some(cold) = &mut self.cold else {
+            self.has_send_waiters = false;
+            return false;
+        };
+        if let Some(pos) = cold.send_waiters.iter().position(|w| w.id == id) {
+            cold.send_waiters.remove(pos);
+            self.has_send_waiters = !cold.send_waiters.is_empty();
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn pop_send_waiter(&mut self) -> Option<Waker> {
+        if !self.has_send_waiters {
+            return None;
+        }
+        let Some(cold) = &mut self.cold else {
+            self.has_send_waiters = false;
+            return None;
+        };
+        let w = cold.send_waiters.pop_front().map(|w| w.waker);
+        self.has_send_waiters = !cold.send_waiters.is_empty();
+        w
+    }
+
+    #[inline]
+    fn drain_send_waiters(&mut self) -> Vec<Waker> {
+        if !self.has_send_waiters {
+            return Vec::new();
+        }
+        self.drain_send_waiters_cold()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn drain_send_waiters_cold(&mut self) -> Vec<Waker> {
+        self.has_send_waiters = false;
+        self.cold
+            .as_mut()
+            .map_or_else(Vec::new, |c| c.send_waiters.drain(..).map(|w| w.waker).collect())
+    }
+
+    #[inline]
+    fn is_idle_empty(&self) -> bool {
+        !self.has_system()
+            && self.total_user_len() == 0
+            && (self.flags & (FLAG_DRAINING | FLAG_CLOSED)) == 0
     }
 
     #[inline]
@@ -143,13 +378,36 @@ impl<M> LocalMailboxState<M> {
         id
     }
 
+    fn closed_event(&self) -> Option<(Incarnation, ExitReason)> {
+        if !self.is_closed() {
+            return None;
+        }
+        if let Some(c) = &self.cold
+            && let Some(closed) = &c.closed
+        {
+            return Some(closed.clone());
+        }
+        match self.flags & CLOSED_REASON_MASK {
+            CLOSED_NORMAL => Some((Incarnation::INITIAL, ExitReason::Normal)),
+            CLOSED_PASSIVATED => Some((Incarnation::INITIAL, ExitReason::Passivated)),
+            CLOSED_KILLED => Some((Incarnation::INITIAL, ExitReason::Killed)),
+            _ => unreachable!("closed local mailbox always records reason"),
+        }
+    }
+
     #[inline]
     fn maybe_shrink_user_queue(&mut self) {
-        if let Some(threshold) = self.config.shrink_threshold {
-            if self.user_queue.is_empty() && self.user_queue.capacity() > threshold {
-                self.user_queue = VecDeque::new();
-            }
-            if let Some(p) = &mut self.priority {
+        let threshold = self.shrink_threshold;
+        if threshold == usize::MAX {
+            return;
+        }
+        if self.user_queue.is_empty() && self.user_queue.capacity() > threshold {
+            self.user_queue = VecDeque::new();
+        }
+        if (self.flags & (FLAG_HAS_PRIORITY | FLAG_HAS_TRACES)) != 0
+            && let Some(cold) = &mut self.cold
+        {
+            if let Some(p) = &mut cold.priority {
                 if p.high.is_empty() && p.high.capacity() > threshold {
                     p.high = VecDeque::new();
                 }
@@ -157,7 +415,7 @@ impl<M> LocalMailboxState<M> {
                     p.low = VecDeque::new();
                 }
             }
-            if let Some(tr) = &self.traces
+            if let Some(tr) = &cold.traces
                 && tr.normal.is_empty()
                 && tr.high.is_empty()
                 && tr.low.is_empty()
@@ -165,7 +423,8 @@ impl<M> LocalMailboxState<M> {
                     || tr.high.capacity() > threshold
                     || tr.low.capacity() > threshold)
             {
-                self.traces = None;
+                cold.traces = None;
+                self.flags &= !FLAG_HAS_TRACES;
             }
         }
     }
@@ -184,11 +443,17 @@ impl<M> LocalMailboxState<M> {
         self.record_enqueue_len(len);
     }
 
-    fn ensure_traces(&mut self) -> &mut LocalTraceLanes {
-        if self.traces.is_none() {
-            let mut normal = VecDeque::with_capacity(self.user_queue.len() + 1);
-            normal.resize(self.user_queue.len(), None);
-            let (high_len, low_len) = self
+    #[cold]
+    fn ensure_traces(&mut self) {
+        if self.has_traces() {
+            return;
+        }
+        let normal_len = self.user_queue.len();
+        let cold = self.cold_mut();
+        if cold.traces.is_none() {
+            let mut normal = VecDeque::with_capacity(normal_len + 1);
+            normal.resize(normal_len, None);
+            let (high_len, low_len) = cold
                 .priority
                 .as_ref()
                 .map_or((0, 0), |p| (p.high.len(), p.low.len()));
@@ -196,138 +461,166 @@ impl<M> LocalMailboxState<M> {
             high.resize(high_len, None);
             let mut low = VecDeque::with_capacity(low_len);
             low.resize(low_len, None);
-            self.traces = Some(Box::new(LocalTraceLanes { normal, high, low }));
+            cold.traces = Some(Box::new(LocalTraceLanes { normal, high, low }));
         }
-        self.traces.as_mut().expect("traces initialized")
+        self.flags |= FLAG_HAS_TRACES;
     }
 
+    #[cold]
+    fn try_push_user_priority(
+        &mut self,
+        msg: M,
+        trace: Option<&TraceContext>,
+        allow_overflow: bool,
+    ) -> Result<(Option<Waker>, Option<M>), TrySendError<M>> {
+        let prio = {
+            let p = self
+                .cold
+                .as_ref()
+                .and_then(|c| c.priority.as_ref())
+                .expect("checked");
+            (p.classify)(&msg)
+        };
+        let mut evicted = None;
+        let full = self.total_user_len() >= self.capacity;
+        if full {
+            if allow_overflow && self.is_drop_oldest() {
+                let cold = self.cold.as_mut().expect("checked");
+                let p = cold.priority.as_mut().expect("checked");
+                evicted = match prio {
+                    MessagePriority::Low => {
+                        let e = p.low.pop_front();
+                        if e.is_some()
+                            && let Some(tr) = &mut cold.traces
+                        {
+                            let _ = tr.low.pop_front();
+                        }
+                        e
+                    }
+                    MessagePriority::Normal => {
+                        if let Some(e) = p.low.pop_front() {
+                            if let Some(tr) = &mut cold.traces {
+                                let _ = tr.low.pop_front();
+                            }
+                            Some(e)
+                        } else {
+                            let e = self.user_queue.pop_front();
+                            if e.is_some()
+                                && let Some(tr) = &mut cold.traces
+                            {
+                                let _ = tr.normal.pop_front();
+                            }
+                            e
+                        }
+                    }
+                    MessagePriority::High => {
+                        if let Some(e) = p.low.pop_front() {
+                            if let Some(tr) = &mut cold.traces {
+                                let _ = tr.low.pop_front();
+                            }
+                            Some(e)
+                        } else if let Some(e) = self.user_queue.pop_front() {
+                            if let Some(tr) = &mut cold.traces {
+                                let _ = tr.normal.pop_front();
+                            }
+                            Some(e)
+                        } else {
+                            let e = p.high.pop_front();
+                            if e.is_some()
+                                && let Some(tr) = &mut cold.traces
+                            {
+                                let _ = tr.high.pop_front();
+                            }
+                            e
+                        }
+                    }
+                };
+                cold.dropped_total = cold.dropped_total.saturating_add(1);
+                if evicted.is_none() {
+                    return Ok((None, Some(msg)));
+                }
+            } else {
+                return Err(TrySendError::Full(msg));
+            }
+        }
+        if trace.is_some() {
+            self.ensure_traces();
+        }
+        let tc = trace.copied();
+        let cold = self.cold.as_mut().expect("checked");
+        match prio {
+            MessagePriority::High => {
+                cold.priority.as_mut().expect("checked").high.push_back(msg);
+                if let Some(tr) = &mut cold.traces {
+                    tr.high.push_back(tc);
+                }
+            }
+            MessagePriority::Normal => {
+                self.user_queue.push_back(msg);
+                if let Some(tr) = &mut cold.traces {
+                    tr.normal.push_back(tc);
+                }
+            }
+            MessagePriority::Low => {
+                cold.priority.as_mut().expect("checked").low.push_back(msg);
+                if let Some(tr) = &mut cold.traces {
+                    tr.low.push_back(tc);
+                }
+            }
+        }
+        self.record_enqueue();
+        let recv_waker = self.recv_waker.take().map(|r| r.waker);
+        Ok((recv_waker, evicted))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn evict_oldest_user(&mut self) -> Option<M> {
+        let evicted = self.user_queue.pop_front();
+        if evicted.is_some()
+            && self.has_traces()
+            && let Some(cold) = &mut self.cold
+            && let Some(tr) = &mut cold.traces
+        {
+            let _ = tr.normal.pop_front();
+        }
+        let cold = self.cold_mut();
+        cold.dropped_total = cold.dropped_total.saturating_add(1);
+        evicted
+    }
+
+    #[inline]
     fn try_push_user(
         &mut self,
         msg: M,
-        trace: Option<TraceContext>,
+        trace: Option<&TraceContext>,
         allow_overflow: bool,
     ) -> Result<(Option<Waker>, Option<M>), TrySendError<M>> {
         if !self.is_accepting_user() {
             return Err(TrySendError::Closed(msg));
         }
 
-        if self.priority.is_some() {
-            let prio = {
-                let p = self.priority.as_ref().expect("checked");
-                (p.classify)(&msg)
-            };
-            let mut evicted = None;
-            let full = {
-                let p = self.priority.as_ref().expect("checked");
-                self.user_queue.len() + p.high.len() + p.low.len() >= self.capacity
-            };
-            if full {
-                if allow_overflow && self.config.overflow == OverflowPolicy::DropOldest {
-                    let p = self.priority.as_mut().expect("checked");
-                    evicted = match prio {
-                        MessagePriority::Low => {
-                            let e = p.low.pop_front();
-                            if e.is_some()
-                                && let Some(tr) = &mut self.traces
-                            {
-                                let _ = tr.low.pop_front();
-                            }
-                            e
-                        }
-                        MessagePriority::Normal => {
-                            if let Some(e) = p.low.pop_front() {
-                                if let Some(tr) = &mut self.traces {
-                                    let _ = tr.low.pop_front();
-                                }
-                                Some(e)
-                            } else {
-                                let e = self.user_queue.pop_front();
-                                if e.is_some()
-                                    && let Some(tr) = &mut self.traces
-                                {
-                                    let _ = tr.normal.pop_front();
-                                }
-                                e
-                            }
-                        }
-                        MessagePriority::High => {
-                            if let Some(e) = p.low.pop_front() {
-                                if let Some(tr) = &mut self.traces {
-                                    let _ = tr.low.pop_front();
-                                }
-                                Some(e)
-                            } else if let Some(e) = self.user_queue.pop_front() {
-                                if let Some(tr) = &mut self.traces {
-                                    let _ = tr.normal.pop_front();
-                                }
-                                Some(e)
-                            } else {
-                                let e = p.high.pop_front();
-                                if e.is_some()
-                                    && let Some(tr) = &mut self.traces
-                                {
-                                    let _ = tr.high.pop_front();
-                                }
-                                e
-                            }
-                        }
-                    };
-                    self.dropped_total = self.dropped_total.saturating_add(1);
-                    if evicted.is_none() {
-                        return Ok((None, Some(msg)));
-                    }
-                } else {
-                    return Err(TrySendError::Full(msg));
-                }
-            }
-            if trace.is_some() {
-                let _ = self.ensure_traces();
-            }
-            match prio {
-                MessagePriority::High => {
-                    self.priority.as_mut().expect("checked").high.push_back(msg);
-                    if let Some(tr) = &mut self.traces {
-                        tr.high.push_back(trace);
-                    }
-                }
-                MessagePriority::Normal => {
-                    self.user_queue.push_back(msg);
-                    if let Some(tr) = &mut self.traces {
-                        tr.normal.push_back(trace);
-                    }
-                }
-                MessagePriority::Low => {
-                    self.priority.as_mut().expect("checked").low.push_back(msg);
-                    if let Some(tr) = &mut self.traces {
-                        tr.low.push_back(trace);
-                    }
-                }
-            }
-            self.record_enqueue();
-            let recv_waker = self.recv_waker.take().map(|r| r.waker);
-            return Ok((recv_waker, evicted));
+        if self.has_priority() {
+            return self.try_push_user_priority(msg, trace, allow_overflow);
         }
 
         let mut evicted = None;
         if self.user_queue.len() >= self.capacity {
-            if allow_overflow && self.config.overflow == OverflowPolicy::DropOldest {
-                evicted = self.user_queue.pop_front();
-                if evicted.is_some()
-                    && let Some(tr) = &mut self.traces
-                {
-                    let _ = tr.normal.pop_front();
-                }
-                self.dropped_total = self.dropped_total.saturating_add(1);
+            if allow_overflow && self.is_drop_oldest() {
+                evicted = self.evict_oldest_user();
             } else {
                 return Err(TrySendError::Full(msg));
             }
         }
         if trace.is_some() {
-            let _ = self.ensure_traces();
+            self.ensure_traces();
         }
         self.user_queue.push_back(msg);
-        if let Some(tr) = &mut self.traces {
-            tr.normal.push_back(trace);
+        if self.has_traces()
+            && let Some(cold) = &mut self.cold
+            && let Some(tr) = &mut cold.traces
+        {
+            tr.normal.push_back(trace.copied());
         }
         let len = self.user_queue.len();
         self.record_enqueue_len(len);
@@ -336,20 +629,24 @@ impl<M> LocalMailboxState<M> {
     }
 
     fn push_system(&mut self, signal: SystemSignal) -> Result<SystemPushWakes, SystemSignal> {
-        if self.closed.is_some() {
+        if self.is_closed() {
             return Err(signal);
         }
         let mut drained_senders = Vec::new();
         let mut kill_waker = None;
-        if matches!(signal, SystemSignal::DrainAndStop | SystemSignal::Passivate) && !self.draining {
-            self.draining = true;
-            drained_senders = self.send_waiters.drain(..).map(|w| w.waker).collect();
+        if matches!(signal, SystemSignal::DrainAndStop | SystemSignal::Passivate)
+            && !self.is_draining()
+        {
+            self.flags |= FLAG_DRAINING;
+            drained_senders = self.drain_send_waiters();
         }
         if matches!(signal, SystemSignal::Kill) {
-            self.killed = true;
-            kill_waker = self.kill_waker.take().map(|r| r.waker);
+            self.flags |= FLAG_KILLED;
+            if let Some(cold) = &mut self.cold {
+                kill_waker = cold.kill_waker.take().map(|r| r.waker);
+            }
         }
-        self.system_queue.push_back(signal);
+        self.enqueue_system_signal(signal);
         let recv_waker = self.recv_waker.take().map(|r| r.waker);
         Ok(SystemPushWakes {
             recv_waker,
@@ -358,56 +655,137 @@ impl<M> LocalMailboxState<M> {
         })
     }
 
+    #[inline]
     fn pop_system(&mut self) -> Option<SystemSignal> {
-        self.system_queue.pop_front()
+        if self.pending_ctrl == CTRL_NONE {
+            return None;
+        }
+        self.pop_system_cold()
     }
 
-    #[inline]
-    fn pop_user_traced(&mut self) -> Option<(M, Option<TraceContext>)> {
-        if let Some(p) = &mut self.priority {
-            if let Some(msg) = p.high.pop_front() {
-                let trace = self
-                    .traces
-                    .as_mut()
-                    .and_then(|tr| tr.high.pop_front().flatten());
-                Some((msg, trace))
-            } else if let Some(msg) = self.user_queue.pop_front() {
-                let trace = self
-                    .traces
-                    .as_mut()
-                    .and_then(|tr| tr.normal.pop_front().flatten());
-                Some((msg, trace))
-            } else if let Some(msg) = p.low.pop_front() {
-                let trace = self
-                    .traces
-                    .as_mut()
-                    .and_then(|tr| tr.low.pop_front().flatten());
-                Some((msg, trace))
-            } else {
-                None
+    #[cold]
+    #[inline(never)]
+    fn pop_system_cold(&mut self) -> Option<SystemSignal> {
+        let code = self.pending_ctrl;
+        if code != CTRL_QUEUED {
+            self.pending_ctrl = CTRL_NONE;
+            return Some(decode_simple_ctrl(code));
+        }
+        let cold = self.cold.as_mut()?;
+        let sig = cold.system_queue.pop_front();
+        if cold.system_queue.is_empty() {
+            self.pending_ctrl = CTRL_NONE;
+        }
+        sig
+    }
+
+    #[cold]
+    fn pop_user_priority_into(&mut self, trace_out: &mut Option<TraceContext>) -> Option<M> {
+        let cold = self.cold.as_mut()?;
+        let p = cold.priority.as_mut()?;
+        if let Some(m) = p.high.pop_front() {
+            if let Some(tr) = &mut cold.traces
+                && let Some(Some(tc)) = tr.high.pop_front()
+            {
+                *trace_out = Some(tc);
             }
-        } else if let Some(msg) = self.user_queue.pop_front() {
-            let trace = self
-                .traces
-                .as_mut()
-                .and_then(|tr| tr.normal.pop_front().flatten());
-            Some((msg, trace))
+            Some(m)
+        } else if let Some(m) = self.user_queue.pop_front() {
+            if let Some(tr) = &mut cold.traces
+                && let Some(Some(tc)) = tr.normal.pop_front()
+            {
+                *trace_out = Some(tc);
+            }
+            Some(m)
+        } else if let Some(m) = p.low.pop_front() {
+            if let Some(tr) = &mut cold.traces
+                && let Some(Some(tc)) = tr.low.pop_front()
+            {
+                *trace_out = Some(tc);
+            }
+            Some(m)
         } else {
             None
         }
     }
 
+    #[inline]
+    fn pop_user_into(&mut self, trace_out: &mut Option<TraceContext>) -> Option<M> {
+        if self.has_priority() {
+            return self.pop_user_priority_into(trace_out);
+        }
+        let msg = self.user_queue.pop_front()?;
+        if self.has_traces()
+            && let Some(cold) = &mut self.cold
+            && let Some(tr) = &mut cold.traces
+            && let Some(Some(tc)) = tr.normal.pop_front()
+        {
+            *trace_out = Some(tc);
+        }
+        Some(msg)
+    }
+
     fn drain_all_user(&mut self) -> Vec<M> {
         let mut out = Vec::with_capacity(self.total_user_len());
-        if let Some(p) = &mut self.priority {
-            out.extend(p.high.drain(..));
+        if let Some(cold) = &mut self.cold {
+            if let Some(p) = &mut cold.priority {
+                out.extend(p.high.drain(..));
+            }
+            out.extend(self.user_queue.drain(..));
+            if let Some(p) = &mut cold.priority {
+                out.extend(p.low.drain(..));
+            }
+            cold.traces = None;
+            self.flags &= !FLAG_HAS_TRACES;
+        } else {
+            out.extend(self.user_queue.drain(..));
         }
-        out.extend(self.user_queue.drain(..));
-        if let Some(p) = &mut self.priority {
-            out.extend(p.low.drain(..));
-        }
-        self.traces = None;
         out
+    }
+
+    #[inline]
+    fn pop_any_recv_item(&mut self) -> (Option<MailboxRecvItem<M>>, Option<Waker>) {
+        if let Some(sig) = self.pop_system() {
+            return (Some(MailboxRecvItem::System(Box::new(sig))), None);
+        }
+        if !self.has_priority() && !self.has_traces() {
+            let Some(msg) = self.user_queue.pop_front() else {
+                return (None, None);
+            };
+            if self.user_queue.is_empty() {
+                self.maybe_shrink_user_queue();
+            }
+            let sender_waker = if self.has_send_waiters && !self.is_full() && self.is_accepting_user()
+            {
+                self.pop_send_waiter()
+            } else {
+                None
+            };
+            return (Some(MailboxRecvItem::User(msg)), sender_waker);
+        }
+        self.pop_any_recv_item_cold()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn pop_any_recv_item_cold(&mut self) -> (Option<MailboxRecvItem<M>>, Option<Waker>) {
+        let mut trace = None;
+        let Some(msg) = self.pop_user_into(&mut trace) else {
+            return (None, None);
+        };
+        if self.user_queue.is_empty() {
+            self.maybe_shrink_user_queue();
+        }
+        let sender_waker = if self.has_send_waiters && !self.is_full() && self.is_accepting_user() {
+            self.pop_send_waiter()
+        } else {
+            None
+        };
+        let item = match trace {
+            None => MailboxRecvItem::User(msg),
+            Some(tc) => MailboxRecvItem::UserTraced(Box::new((msg, tc))),
+        };
+        (Some(item), sender_waker)
     }
 
     #[inline]
@@ -415,54 +793,19 @@ impl<M> LocalMailboxState<M> {
         &mut self,
         trace_out: &mut Option<TraceContext>,
     ) -> (Result<Option<M>, Box<SystemSignal>>, Option<Waker>) {
-        if let Some(sig) = self.system_queue.pop_front() {
+        if let Some(sig) = self.pop_system() {
             return (Err(Box::new(sig)), None);
         }
-        let msg = if let Some(p) = &mut self.priority {
-            if let Some(m) = p.high.pop_front() {
-                if let Some(tr) = &mut self.traces
-                    && let Some(Some(tc)) = tr.high.pop_front()
-                {
-                    *trace_out = Some(tc);
-                }
-                Some(m)
-            } else if let Some(m) = self.user_queue.pop_front() {
-                if let Some(tr) = &mut self.traces
-                    && let Some(Some(tc)) = tr.normal.pop_front()
-                {
-                    *trace_out = Some(tc);
-                }
-                Some(m)
-            } else if let Some(m) = p.low.pop_front() {
-                if let Some(tr) = &mut self.traces
-                    && let Some(Some(tc)) = tr.low.pop_front()
-                {
-                    *trace_out = Some(tc);
-                }
-                Some(m)
-            } else {
-                None
-            }
-        } else if let Some(m) = self.user_queue.pop_front() {
-            if let Some(tr) = &mut self.traces
-                && let Some(Some(tc)) = tr.normal.pop_front()
-            {
-                *trace_out = Some(tc);
-            }
-            Some(m)
-        } else {
-            None
-        };
-        if let Some(msg) = msg {
+        if let Some(msg) = self.pop_user_into(trace_out) {
             if self.user_queue.is_empty() {
                 self.maybe_shrink_user_queue();
             }
-            let sender_waker =
-                if !self.send_waiters.is_empty() && !self.is_full() && self.is_accepting_user() {
-                    self.send_waiters.pop_front().map(|w| w.waker)
-                } else {
-                    None
-                };
+            let sender_waker = if self.has_send_waiters && !self.is_full() && self.is_accepting_user()
+            {
+                self.pop_send_waiter()
+            } else {
+                None
+            };
             return (Ok(Some(msg)), sender_waker);
         }
         (Ok(None), None)
@@ -470,19 +813,20 @@ impl<M> LocalMailboxState<M> {
 
     #[inline]
     fn pop_any_traced(&mut self) -> (Option<TracedMailboxItem<M>>, Option<Waker>) {
-        if let Some(sig) = self.system_queue.pop_front() {
+        if let Some(sig) = self.pop_system() {
             return (Some((MailboxItem::System(sig), None)), None);
         }
-        if let Some((msg, trace)) = self.pop_user_traced() {
+        let mut trace = None;
+        if let Some(msg) = self.pop_user_into(&mut trace) {
             if self.user_queue.is_empty() {
                 self.maybe_shrink_user_queue();
             }
-            let sender_waker =
-                if !self.send_waiters.is_empty() && !self.is_full() && self.is_accepting_user() {
-                    self.send_waiters.pop_front().map(|w| w.waker)
-                } else {
-                    None
-                };
+            let sender_waker = if self.has_send_waiters && !self.is_full() && self.is_accepting_user()
+            {
+                self.pop_send_waiter()
+            } else {
+                None
+            };
             return (Some((MailboxItem::User(msg), trace)), sender_waker);
         }
         (None, None)
@@ -496,12 +840,91 @@ impl<M> LocalMailboxState<M> {
     fn metrics(&self) -> MailboxMetrics {
         MailboxMetrics {
             user_len: self.total_user_len(),
-            system_len: self.system_queue.len(),
+            system_len: self.system_len(),
             capacity: self.capacity,
             enqueued_total: self.enqueued_total,
-            dropped_total: self.dropped_total,
+            dropped_total: self.cold.as_ref().map_or(0, |c| c.dropped_total),
             high_water_mark: self.high_water_mark,
         }
+    }
+}
+
+impl<M> LocalMailboxInner<M> {
+    fn request_sys_status(&self, reply: ReplyTo<ActorSysStatus>) -> bool {
+        let (accepted, recv_waker, rejected) = {
+            let mut state = self.state.borrow_mut();
+            let pending_len = state.cold.as_ref().map_or(0, |c| c.sys_queries.len());
+            if state.is_closed() || pending_len >= MAX_PENDING_SYS_QUERIES {
+                (false, None, Some(reply))
+            } else {
+                let need_signal = {
+                    let cold = state.cold_mut();
+                    cold.sys_queries.push_back(reply);
+                    if !cold.inspect_queued {
+                        cold.inspect_queued = true;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                let wake = if need_signal {
+                    state.enqueue_system_signal(SystemSignal::Inspect);
+                    state.recv_waker.take().map(|r| r.waker)
+                } else {
+                    None
+                };
+                (true, wake, None)
+            }
+        };
+        drop(rejected);
+        if let Some(waker) = recv_waker {
+            waker.wake();
+        }
+        accepted
+    }
+
+    fn send_system(&self, signal: SystemSignal) -> Result<(), SystemSignal> {
+        let result = {
+            let mut state = self.state.borrow_mut();
+            state.push_system(signal)
+        };
+        match result {
+            Ok(wakes) => {
+                if let Some(waker) = wakes.recv_waker {
+                    waker.wake();
+                }
+                if let Some(waker) = wakes.kill_waker {
+                    waker.wake();
+                }
+                for waker in wakes.drained_senders {
+                    waker.wake();
+                }
+                Ok(())
+            }
+            Err(signal) => Err(signal),
+        }
+    }
+}
+
+impl<M> TrackedMailbox for LocalMailboxInner<M> {
+    #[inline]
+    fn metrics(&self) -> MailboxMetrics {
+        self.state.borrow().metrics()
+    }
+
+    #[inline]
+    fn request_sys_status(&self, reply: ReplyTo<ActorSysStatus>) -> bool {
+        LocalMailboxInner::request_sys_status(self, reply)
+    }
+
+    #[inline]
+    fn drain_and_stop(&self) {
+        let _ = self.send_system(SystemSignal::DrainAndStop);
+    }
+
+    #[inline]
+    fn kill(&self) {
+        let _ = self.send_system(SystemSignal::Kill);
     }
 }
 
@@ -519,18 +942,20 @@ pub fn local_mailbox_with_dead_letters<M>(
     config: MailboxConfig,
     dead_letter: Option<DeadLetterHook>,
 ) -> (LocalMailboxTx<M>, LocalMailboxRx<M>) {
-    let state = Rc::new(RefCell::new(LocalMailboxState::new(
+    let inner = Rc::new(LocalMailboxInner {
         actor_id,
-        config,
         dead_letter,
-        None,
-    )));
+        state: RefCell::new(LocalMailboxState::new(config, None)),
+    });
     (
         LocalMailboxTx {
             actor_id,
-            state: Rc::clone(&state),
+            inner: Rc::clone(&inner),
         },
-        LocalMailboxRx { state },
+        LocalMailboxRx {
+            inner,
+            drained_empty: Cell::new(false),
+        },
     )
 }
 
@@ -547,25 +972,27 @@ pub fn local_priority_mailbox<M>(
         low: VecDeque::new(),
         classify: Box::new(classifier),
     });
-    let state = Rc::new(RefCell::new(LocalMailboxState::new(
+    let inner = Rc::new(LocalMailboxInner {
         actor_id,
-        config,
         dead_letter,
-        Some(lanes),
-    )));
+        state: RefCell::new(LocalMailboxState::new(config, Some(lanes))),
+    });
     (
         LocalMailboxTx {
             actor_id,
-            state: Rc::clone(&state),
+            inner: Rc::clone(&inner),
         },
-        LocalMailboxRx { state },
+        LocalMailboxRx {
+            inner,
+            drained_empty: Cell::new(false),
+        },
     )
 }
 
 /// Cloneable, zero-atomic sending half of a [`local_mailbox`].
 pub struct LocalMailboxTx<M> {
     actor_id: ActorId,
-    state: Rc<RefCell<LocalMailboxState<M>>>,
+    inner: Rc<LocalMailboxInner<M>>,
 }
 
 impl<M> Clone for LocalMailboxTx<M> {
@@ -573,7 +1000,7 @@ impl<M> Clone for LocalMailboxTx<M> {
     fn clone(&self) -> Self {
         Self {
             actor_id: self.actor_id,
-            state: Rc::clone(&self.state),
+            inner: Rc::clone(&self.inner),
         }
     }
 }
@@ -593,16 +1020,26 @@ impl<M> LocalMailboxTx<M> {
         self.actor_id
     }
 
+    /// Returns a type-erased [`TrackedMailbox`] handle backed by this mailbox with zero
+    /// additional heap allocation.
+    #[inline]
+    pub fn tracked_handle(&self) -> Rc<dyn TrackedMailbox>
+    where
+        M: 'static,
+    {
+        Rc::clone(&self.inner) as Rc<dyn TrackedMailbox>
+    }
+
     /// Returns `true` if the mailbox is closed or draining new user messages.
     #[inline]
     pub fn is_closed(&self) -> bool {
-        !self.state.borrow().is_accepting_user()
+        !self.inner.state.borrow().is_accepting_user()
     }
 
     /// Returns a snapshot of mailbox depth and counters.
     #[inline]
     pub fn metrics(&self) -> MailboxMetrics {
-        self.state.borrow().metrics()
+        self.inner.state.borrow().metrics()
     }
 
     /// Attempts to enqueue `msg` without waiting, automatically propagating any ambient
@@ -619,26 +1056,20 @@ impl<M> LocalMailboxTx<M> {
         msg: M,
         trace: Option<TraceContext>,
     ) -> Result<(), TrySendError<M>> {
-        let (result, dead_letter) = {
-            let mut state = self.state.borrow_mut();
-            let res = state.try_push_user(msg, trace, true);
-            let dl = match &res {
-                Ok((_, Some(_))) | Err(TrySendError::Closed(_)) => state.dead_letter.clone(),
-                _ => None,
-            };
-            (res, dl)
+        let result = {
+            let mut state = self.inner.state.borrow_mut();
+            state.try_push_user(msg, trace.as_ref(), true)
         };
         match result {
             Ok((recv_waker, evicted)) => {
-                let had_evicted = evicted.is_some();
-                drop(evicted);
-                if had_evicted
-                    && let Some(hook) = dead_letter
-                {
-                    hook(DeadLetterEvent {
-                        actor_id: self.actor_id,
-                        reason: DeadLetterReason::OverflowDropOldest,
-                    });
+                if evicted.is_some() {
+                    drop(evicted);
+                    if let Some(hook) = &self.inner.dead_letter {
+                        hook(DeadLetterEvent {
+                            actor_id: self.actor_id,
+                            reason: DeadLetterReason::OverflowDropOldest,
+                        });
+                    }
                 }
                 if let Some(waker) = recv_waker {
                     waker.wake();
@@ -646,7 +1077,7 @@ impl<M> LocalMailboxTx<M> {
                 Ok(())
             }
             Err(TrySendError::Closed(msg)) => {
-                if let Some(hook) = dead_letter {
+                if let Some(hook) = &self.inner.dead_letter {
                     hook(DeadLetterEvent {
                         actor_id: self.actor_id,
                         reason: DeadLetterReason::MailboxClosed,
@@ -687,50 +1118,12 @@ impl<M> LocalMailboxTx<M> {
     /// Returns `false` (dropping `reply`) if the mailbox is already closed or has reached
     /// [`MAX_PENDING_SYS_QUERIES`].
     pub fn request_sys_status(&self, reply: ReplyTo<ActorSysStatus>) -> bool {
-        let (accepted, recv_waker, rejected) = {
-            let mut state = self.state.borrow_mut();
-            if state.closed.is_some() || state.sys_queries.len() >= MAX_PENDING_SYS_QUERIES {
-                (false, None, Some(reply))
-            } else {
-                state.sys_queries.push_back(reply);
-                let wake = if !state.inspect_queued {
-                    state.inspect_queued = true;
-                    state.system_queue.push_back(SystemSignal::Inspect);
-                    state.recv_waker.take().map(|r| r.waker)
-                } else {
-                    None
-                };
-                (true, wake, None)
-            }
-        };
-        drop(rejected);
-        if let Some(waker) = recv_waker {
-            waker.wake();
-        }
-        accepted
+        self.inner.request_sys_status(reply)
     }
 
     /// Enqueues a high-priority [`SystemSignal`] ahead of user messages.
     pub fn send_system(&self, signal: SystemSignal) -> Result<(), SystemSignal> {
-        let result = {
-            let mut state = self.state.borrow_mut();
-            state.push_system(signal)
-        };
-        match result {
-            Ok(wakes) => {
-                if let Some(waker) = wakes.recv_waker {
-                    waker.wake();
-                }
-                if let Some(waker) = wakes.kill_waker {
-                    waker.wake();
-                }
-                for waker in wakes.drained_senders {
-                    waker.wake();
-                }
-                Ok(())
-            }
-            Err(signal) => Err(signal),
-        }
+        self.inner.send_system(signal)
     }
 
     /// Registers a watcher callback fired once when this actor terminates.
@@ -739,21 +1132,28 @@ impl<M> LocalMailboxTx<M> {
     /// the recorded termination event so watchers never hang on dead actors.
     pub fn watch(&self, callback: LocalWatchCallback) -> WatcherId {
         let immediate: Option<(WatcherId, DownEvent, LocalWatchCallback)> = {
-            let mut state = self.state.borrow_mut();
-            let id = WatcherId(state.next_watcher_id);
-            state.next_watcher_id = state.next_watcher_id.wrapping_add(1).max(1);
-            if let Some((incarnation, reason)) = &state.closed {
+            let mut state = self.inner.state.borrow_mut();
+            if let Some((incarnation, reason)) = state.closed_event() {
+                let id = {
+                    let cold = state.cold_mut();
+                    let id = WatcherId(cold.next_watcher_id);
+                    cold.next_watcher_id = cold.next_watcher_id.wrapping_add(1).max(1);
+                    id
+                };
                 Some((
                     id,
                     DownEvent {
-                        actor_id: state.actor_id,
-                        incarnation: *incarnation,
-                        reason: reason.clone(),
+                        actor_id: self.actor_id,
+                        incarnation,
+                        reason,
                     },
                     callback,
                 ))
             } else {
-                state.watchers.push(WatcherEntry { id, callback });
+                let cold = state.cold_mut();
+                let id = WatcherId(cold.next_watcher_id);
+                cold.next_watcher_id = cold.next_watcher_id.wrapping_add(1).max(1);
+                cold.watchers.push(WatcherEntry { id, callback });
                 return id;
             }
         };
@@ -767,12 +1167,13 @@ impl<M> LocalMailboxTx<M> {
     /// Removes a previously registered watcher if the actor has not yet terminated.
     pub fn unwatch(&self, watcher_id: WatcherId) -> bool {
         let removed = {
-            let mut state = self.state.borrow_mut();
-            state
-                .watchers
-                .iter()
-                .position(|w| w.id == watcher_id)
-                .map(|idx| state.watchers.swap_remove(idx))
+            let mut state = self.inner.state.borrow_mut();
+            state.cold.as_mut().and_then(|cold| {
+                cold.watchers
+                    .iter()
+                    .position(|w| w.id == watcher_id)
+                    .map(|idx| cold.watchers.swap_remove(idx))
+            })
         };
         let found = removed.is_some();
         drop(removed);
@@ -818,48 +1219,27 @@ impl<M> Future for LocalSendFuture<'_, M> {
         } else {
             this.trace.or_else(current_trace_context)
         };
-        let (outcome, dead_letter) = {
-            let mut state = this.tx.state.borrow_mut();
-            let res = match state.try_push_user(msg, trace, false) {
+        let outcome = {
+            let mut state = this.tx.inner.state.borrow_mut();
+            match state.try_push_user(msg, trace.as_ref(), false) {
                 Ok((recv_waker, evicted)) => {
-                    if let Some(id) = this.waiter_id.take()
-                        && let Some(pos) = state.send_waiters.iter().position(|w| w.id == id)
-                    {
-                        state.send_waiters.remove(pos);
+                    if let Some(id) = this.waiter_id.take() {
+                        state.remove_send_waiter(id);
                     }
                     Ok((recv_waker, evicted))
                 }
                 Err(TrySendError::Closed(msg)) => {
-                    if let Some(id) = this.waiter_id.take()
-                        && let Some(pos) = state.send_waiters.iter().position(|w| w.id == id)
-                    {
-                        state.send_waiters.remove(pos);
+                    if let Some(id) = this.waiter_id.take() {
+                        state.remove_send_waiter(id);
                     }
                     Err(Ok(msg))
                 }
                 Err(TrySendError::Full(msg)) => {
                     match this.waiter_id {
-                        Some(id) => {
-                            if let Some(entry) =
-                                state.send_waiters.iter_mut().find(|w| w.id == id)
-                            {
-                                if !entry.waker.will_wake(cx.waker()) {
-                                    entry.waker = cx.waker().clone();
-                                }
-                            } else {
-                                state.send_waiters.push_back(SendWaiter {
-                                    id,
-                                    waker: cx.waker().clone(),
-                                });
-                            }
-                        }
+                        Some(id) => state.update_or_push_send_waiter(id, cx.waker()),
                         None => {
-                            let id = state.alloc_waiter_id();
+                            let id = state.push_new_send_waiter(cx.waker());
                             this.waiter_id = Some(id);
-                            state.send_waiters.push_back(SendWaiter {
-                                id,
-                                waker: cx.waker().clone(),
-                            });
                         }
                     }
                     Err(Err(msg))
@@ -867,12 +1247,7 @@ impl<M> Future for LocalSendFuture<'_, M> {
                 Err(TrySendError::Unavailable) => {
                     unreachable!("local mailbox never returns TrySendError::Unavailable")
                 }
-            };
-            let dl = match &res {
-                Err(Ok(_)) => state.dead_letter.clone(),
-                _ => None,
-            };
-            (res, dl)
+            }
         };
 
         match outcome {
@@ -884,7 +1259,7 @@ impl<M> Future for LocalSendFuture<'_, M> {
                 Poll::Ready(Ok(()))
             }
             Err(Ok(msg)) => {
-                if let Some(hook) = dead_letter {
+                if let Some(hook) = &this.tx.inner.dead_letter {
                     hook(DeadLetterEvent {
                         actor_id: this.tx.actor_id,
                         reason: DeadLetterReason::MailboxClosed,
@@ -906,12 +1281,11 @@ impl<M> Drop for LocalSendFuture<'_, M> {
             return;
         };
         let next_waker = {
-            let mut state = self.tx.state.borrow_mut();
-            if let Some(pos) = state.send_waiters.iter().position(|w| w.id == id) {
-                state.send_waiters.remove(pos);
+            let mut state = self.tx.inner.state.borrow_mut();
+            if state.remove_send_waiter(id) {
                 None
             } else if self.msg.is_some() && (!state.is_full() || !state.is_accepting_user()) {
-                state.send_waiters.pop_front().map(|w| w.waker)
+                state.pop_send_waiter()
             } else {
                 None
             }
@@ -924,20 +1298,21 @@ impl<M> Drop for LocalSendFuture<'_, M> {
 
 /// Receiving half of a [`local_mailbox`], owned by the actor runner task.
 pub struct LocalMailboxRx<M> {
-    state: Rc<RefCell<LocalMailboxState<M>>>,
+    inner: Rc<LocalMailboxInner<M>>,
+    drained_empty: Cell<bool>,
 }
 
 impl<M> fmt::Debug for LocalMailboxRx<M> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LocalMailboxRx")
-            .field("actor_id", &self.state.borrow().actor_id)
+            .field("actor_id", &self.inner.actor_id)
             .finish()
     }
 }
 
 impl<M> Drop for LocalMailboxRx<M> {
     fn drop(&mut self) {
-        let already_closed = self.state.borrow().closed.is_some();
+        let already_closed = self.inner.state.borrow().is_closed();
         if !already_closed {
             self.close(Incarnation::INITIAL, ExitReason::Killed);
         }
@@ -964,12 +1339,12 @@ impl<M> Future for LocalRecvFuture<'_, M> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         let outcome = {
-            let mut state = this.rx.state.borrow_mut();
+            let mut state = this.rx.inner.state.borrow_mut();
             let (item, sender_waker) = state.pop_any();
             if let Some(item) = item {
                 this.token = None;
                 Ok((Some(item), sender_waker))
-            } else if state.closed.is_some() || state.draining {
+            } else if state.is_closed() || state.is_draining() {
                 this.token = None;
                 Ok((None, None))
             } else {
@@ -1014,7 +1389,7 @@ impl<M> Drop for LocalRecvFuture<'_, M> {
         let Some(token) = self.token.take() else {
             return;
         };
-        let mut state = self.rx.state.borrow_mut();
+        let mut state = self.rx.inner.state.borrow_mut();
         if state.recv_waker.as_ref().is_some_and(|w| w.token == token) {
             state.recv_waker = None;
         }
@@ -1041,12 +1416,15 @@ impl<M> Future for LocalRecvTracedFuture<'_, M> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         let outcome = {
-            let mut state = this.rx.state.borrow_mut();
+            let mut state = this.rx.inner.state.borrow_mut();
             let (item, sender_waker) = state.pop_any_traced();
             if let Some(item) = item {
+                let empty = matches!(item.0, MailboxItem::User(_)) && state.is_idle_empty();
+                this.rx.drained_empty.set(empty);
                 this.token = None;
                 Ok((Some(item), sender_waker))
-            } else if state.closed.is_some() || state.draining {
+            } else if state.is_closed() || state.is_draining() {
+                this.rx.drained_empty.set(false);
                 this.token = None;
                 Ok((None, None))
             } else {
@@ -1091,7 +1469,90 @@ impl<M> Drop for LocalRecvTracedFuture<'_, M> {
         let Some(token) = self.token.take() else {
             return;
         };
-        let mut state = self.rx.state.borrow_mut();
+        let mut state = self.rx.inner.state.borrow_mut();
+        if state.recv_waker.as_ref().is_some_and(|w| w.token == token) {
+            state.recv_waker = None;
+        }
+    }
+}
+
+/// Compact future returned by [`MailboxReceiver::recv_into_mut`] for [`LocalMailboxRx`].
+pub struct LocalRecvIntoMutFuture<'a, M> {
+    rx: &'a mut LocalMailboxRx<M>,
+    token: Option<u64>,
+}
+
+impl<M> fmt::Debug for LocalRecvIntoMutFuture<'_, M> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LocalRecvIntoMutFuture").finish()
+    }
+}
+
+impl<M> Unpin for LocalRecvIntoMutFuture<'_, M> {}
+
+impl<M> Future for LocalRecvIntoMutFuture<'_, M> {
+    type Output = MailboxRecvItem<M>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let outcome = {
+            let mut state = this.rx.inner.state.borrow_mut();
+            let (item, sender_waker) = state.pop_any_recv_item();
+            if let Some(item) = item {
+                let empty = matches!(
+                    item,
+                    MailboxRecvItem::User(_) | MailboxRecvItem::UserTraced(_)
+                ) && state.is_idle_empty();
+                this.rx.drained_empty.set(empty);
+                this.token = None;
+                Ok((item, sender_waker))
+            } else if state.is_closed() || state.is_draining() {
+                this.rx.drained_empty.set(false);
+                this.token = None;
+                Ok((MailboxRecvItem::Closed, None))
+            } else {
+                let token = match this.token {
+                    Some(t) => t,
+                    None => {
+                        let t = state.alloc_waiter_id();
+                        this.token = Some(t);
+                        t
+                    }
+                };
+                let replace = match &state.recv_waker {
+                    Some(existing) if existing.token == token => {
+                        !existing.waker.will_wake(cx.waker())
+                    }
+                    _ => true,
+                };
+                if replace {
+                    state.recv_waker = Some(RecvWaker {
+                        token,
+                        waker: cx.waker().clone(),
+                    });
+                }
+                Err(())
+            }
+        };
+
+        match outcome {
+            Ok((item, sender_waker)) => {
+                if let Some(waker) = sender_waker {
+                    waker.wake();
+                }
+                Poll::Ready(item)
+            }
+            Err(()) => Poll::Pending,
+        }
+    }
+}
+
+impl<M> Drop for LocalRecvIntoMutFuture<'_, M> {
+    fn drop(&mut self) {
+        let Some(token) = self.token.take() else {
+            return;
+        };
+        let mut state = self.rx.inner.state.borrow_mut();
         if state.recv_waker.as_ref().is_some_and(|w| w.token == token) {
             state.recv_waker = None;
         }
@@ -1117,12 +1578,12 @@ impl<M> Future for LocalRecvSystemFuture<'_, M> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        let mut state = this.rx.state.borrow_mut();
+        let mut state = this.rx.inner.state.borrow_mut();
         if let Some(sig) = state.pop_system() {
             this.token = None;
             return Poll::Ready(Some(sig));
         }
-        if state.closed.is_some() {
+        if state.is_closed() {
             this.token = None;
             return Poll::Ready(None);
         }
@@ -1153,7 +1614,7 @@ impl<M> Drop for LocalRecvSystemFuture<'_, M> {
         let Some(token) = self.token.take() else {
             return;
         };
-        let mut state = self.rx.state.borrow_mut();
+        let mut state = self.rx.inner.state.borrow_mut();
         if state.recv_waker.as_ref().is_some_and(|w| w.token == token) {
             state.recv_waker = None;
         }
@@ -1179,8 +1640,8 @@ impl<M> Future for LocalKillFuture<'_, M> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         let this = self.get_mut();
-        let mut state = this.rx.state.borrow_mut();
-        if state.killed || state.closed.is_some() {
+        let mut state = this.rx.inner.state.borrow_mut();
+        if state.is_killed() || state.is_closed() {
             this.token = None;
             return Poll::Ready(());
         }
@@ -1192,12 +1653,13 @@ impl<M> Future for LocalKillFuture<'_, M> {
                 t
             }
         };
-        let replace = match &state.kill_waker {
+        let cold = state.cold_mut();
+        let replace = match &cold.kill_waker {
             Some(existing) if existing.token == token => !existing.waker.will_wake(cx.waker()),
             _ => true,
         };
         if replace {
-            state.kill_waker = Some(RecvWaker {
+            cold.kill_waker = Some(RecvWaker {
                 token,
                 waker: cx.waker().clone(),
             });
@@ -1211,9 +1673,11 @@ impl<M> Drop for LocalKillFuture<'_, M> {
         let Some(token) = self.token.take() else {
             return;
         };
-        let mut state = self.rx.state.borrow_mut();
-        if state.kill_waker.as_ref().is_some_and(|w| w.token == token) {
-            state.kill_waker = None;
+        let mut state = self.rx.inner.state.borrow_mut();
+        if let Some(cold) = &mut state.cold
+            && cold.kill_waker.as_ref().is_some_and(|w| w.token == token)
+        {
+            cold.kill_waker = None;
         }
     }
 }
@@ -1237,7 +1701,7 @@ impl<M: 'static> SelfMsgSender<M> for LocalMailboxTx<M> {
 impl<M> MailboxReceiver<M> for LocalMailboxRx<M> {
     #[inline]
     fn try_recv_system(&self) -> Option<SystemSignal> {
-        self.state.borrow_mut().pop_system()
+        self.inner.state.borrow_mut().pop_system()
     }
 
     #[inline]
@@ -1248,7 +1712,7 @@ impl<M> MailboxReceiver<M> for LocalMailboxRx<M> {
     #[inline]
     fn try_recv_traced(&self) -> Option<(MailboxItem<M>, Option<TraceContext>)> {
         let (item, sender_waker) = {
-            let mut state = self.state.borrow_mut();
+            let mut state = self.inner.state.borrow_mut();
             state.pop_any_traced()
         };
         if let Some(waker) = sender_waker {
@@ -1263,13 +1727,25 @@ impl<M> MailboxReceiver<M> for LocalMailboxRx<M> {
         trace_out: &mut Option<TraceContext>,
     ) -> Result<Option<M>, Box<SystemSignal>> {
         let (res, sender_waker) = {
-            let mut state = self.state.borrow_mut();
+            let mut state = self.inner.state.borrow_mut();
             state.pop_any_into(trace_out)
         };
         if let Some(waker) = sender_waker {
             waker.wake();
         }
         res
+    }
+
+    #[inline]
+    fn try_recv_batch_item(&mut self) -> Option<MailboxRecvItem<M>> {
+        let (item, sender_waker) = {
+            let mut state = self.inner.state.borrow_mut();
+            state.pop_any_recv_item()
+        };
+        if let Some(waker) = sender_waker {
+            waker.wake();
+        }
+        item
     }
 
     #[inline]
@@ -1288,10 +1764,26 @@ impl<M> MailboxReceiver<M> for LocalMailboxRx<M> {
         }
     }
 
+    #[inline]
+    fn recv_into_mut(&mut self) -> impl Future<Output = MailboxRecvItem<M>> {
+        LocalRecvIntoMutFuture {
+            rx: self,
+            token: None,
+        }
+    }
+
+    #[inline]
+    fn was_empty_after_recv(&mut self) -> bool {
+        self.drained_empty.get()
+    }
+
     fn take_sys_status_queries(&self) -> Vec<ReplyTo<ActorSysStatus>> {
-        let mut state = self.state.borrow_mut();
-        state.inspect_queued = false;
-        state.sys_queries.drain(..).collect()
+        let mut state = self.inner.state.borrow_mut();
+        let Some(cold) = &mut state.cold else {
+            return Vec::new();
+        };
+        cold.inspect_queued = false;
+        cold.sys_queries.drain(..).collect()
     }
 
     #[inline]
@@ -1312,12 +1804,12 @@ impl<M> MailboxReceiver<M> for LocalMailboxRx<M> {
 
     fn mark_draining(&self) {
         let (recv_waker, drained_senders) = {
-            let mut state = self.state.borrow_mut();
-            if state.closed.is_some() || state.draining {
+            let mut state = self.inner.state.borrow_mut();
+            if !state.is_accepting_user() {
                 return;
             }
-            state.draining = true;
-            let senders: Vec<Waker> = state.send_waiters.drain(..).map(|w| w.waker).collect();
+            state.flags |= FLAG_DRAINING;
+            let senders = state.drain_send_waiters();
             let recv = state.recv_waker.take().map(|r| r.waker);
             (recv, senders)
         };
@@ -1331,7 +1823,6 @@ impl<M> MailboxReceiver<M> for LocalMailboxRx<M> {
 
     fn close(&self, incarnation: Incarnation, reason: ExitReason) {
         let (
-            actor_id,
             event_reason,
             recv_waker,
             kill_waker,
@@ -1339,25 +1830,46 @@ impl<M> MailboxReceiver<M> for LocalMailboxRx<M> {
             watchers,
             unread_user,
             sys_queries,
-            dead_letter,
         ) = {
-            let mut state = self.state.borrow_mut();
-            if state.closed.is_some() {
+            let mut state = self.inner.state.borrow_mut();
+            if state.is_closed() {
                 return;
             }
-            state.draining = true;
-            state.closed = Some((incarnation, reason.clone()));
+            state.flags |= FLAG_DRAINING | FLAG_CLOSED;
+            let simple_bits = if incarnation == Incarnation::INITIAL {
+                match &reason {
+                    ExitReason::Normal => CLOSED_NORMAL,
+                    ExitReason::Passivated => CLOSED_PASSIVATED,
+                    ExitReason::Killed => CLOSED_KILLED,
+                    _ => 0,
+                }
+            } else {
+                0
+            };
+            if simple_bits != 0 {
+                state.flags = (state.flags & !CLOSED_REASON_MASK) | simple_bits;
+                if let Some(cold) = &mut state.cold {
+                    cold.closed = None;
+                }
+            } else {
+                state.flags &= !CLOSED_REASON_MASK;
+                state.cold_mut().closed = Some((incarnation, reason.clone()));
+            }
             let recv_waker = state.recv_waker.take().map(|r| r.waker);
-            let kill_waker = state.kill_waker.take().map(|r| r.waker);
-            let send_waiters: Vec<Waker> = state.send_waiters.drain(..).map(|w| w.waker).collect();
-            let watchers = core::mem::take(&mut state.watchers);
+            let send_waiters = state.drain_send_waiters();
+            let (kill_waker, watchers, sys_queries) = if let Some(cold) = &mut state.cold {
+                cold.inspect_queued = false;
+                (
+                    cold.kill_waker.take().map(|r| r.waker),
+                    core::mem::take(&mut cold.watchers),
+                    cold.sys_queries.drain(..).collect::<Vec<_>>(),
+                )
+            } else {
+                (None, Vec::new(), Vec::new())
+            };
             let unread_user = state.drain_all_user();
-            let sys_queries: Vec<ReplyTo<ActorSysStatus>> = state.sys_queries.drain(..).collect();
-            state.inspect_queued = false;
-            let dead_letter = state.dead_letter.clone();
-            state.system_queue.clear();
+            state.clear_system();
             (
-                state.actor_id,
                 reason,
                 recv_waker,
                 kill_waker,
@@ -1365,17 +1877,16 @@ impl<M> MailboxReceiver<M> for LocalMailboxRx<M> {
                 watchers,
                 unread_user,
                 sys_queries,
-                dead_letter,
             )
         };
         drop(sys_queries);
         let unread_count = unread_user.len();
         drop(unread_user);
         if unread_count > 0
-            && let Some(hook) = dead_letter
+            && let Some(hook) = &self.inner.dead_letter
         {
             hook(DeadLetterEvent {
-                actor_id,
+                actor_id: self.inner.actor_id,
                 reason: DeadLetterReason::UnreadOnClose(unread_count),
             });
         }
@@ -1390,7 +1901,7 @@ impl<M> MailboxReceiver<M> for LocalMailboxRx<M> {
         }
         for watcher in watchers {
             (watcher.callback)(DownEvent {
-                actor_id,
+                actor_id: self.inner.actor_id,
                 incarnation,
                 reason: event_reason.clone(),
             });
@@ -1399,27 +1910,26 @@ impl<M> MailboxReceiver<M> for LocalMailboxRx<M> {
 
     #[inline]
     fn metrics(&self) -> MailboxMetrics {
-        self.state.borrow().metrics()
+        self.inner.state.borrow().metrics()
     }
 
     #[inline]
     fn user_len(&self) -> usize {
-        self.state.borrow().total_user_len()
+        self.inner.state.borrow().total_user_len()
     }
 
     #[inline]
     fn is_draining(&self) -> bool {
-        self.state.borrow().draining
+        self.inner.state.borrow().is_draining()
     }
 
     fn self_sender(&self) -> Rc<dyn SelfMsgSender<M>>
     where
         M: 'static,
     {
-        let actor_id = self.state.borrow().actor_id;
         Rc::new(LocalMailboxTx {
-            actor_id,
-            state: Rc::clone(&self.state),
+            actor_id: self.inner.actor_id,
+            inner: Rc::clone(&self.inner),
         })
     }
 }

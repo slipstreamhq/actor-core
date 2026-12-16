@@ -22,15 +22,15 @@ use crate::{
 };
 
 pub use local::{
-    LocalKillFuture, LocalMailboxRx, LocalMailboxTx, LocalRecvFuture, LocalRecvSystemFuture,
-    LocalRecvTracedFuture, LocalSendFuture, local_mailbox, local_mailbox_with_dead_letters,
-    local_priority_mailbox,
+    LocalKillFuture, LocalMailboxRx, LocalMailboxTx, LocalRecvFuture, LocalRecvIntoMutFuture,
+    LocalRecvSystemFuture, LocalRecvTracedFuture, LocalSendFuture, local_mailbox,
+    local_mailbox_with_dead_letters, local_priority_mailbox,
 };
 #[cfg(feature = "std")]
 pub use shared::{
-    SharedKillFuture, SharedMailboxRx, SharedMailboxTx, SharedRecvFuture, SharedRecvSystemFuture,
-    SharedRecvTracedFuture, SharedSendFuture, SharedWatchCallback, shared_mailbox,
-    shared_mailbox_with_dead_letters, shared_priority_mailbox,
+    SharedKillFuture, SharedMailboxRx, SharedMailboxTx, SharedRecvFuture, SharedRecvIntoMutFuture,
+    SharedRecvSystemFuture, SharedRecvTracedFuture, SharedRecvTracedMutFuture, SharedSendFuture,
+    SharedWatchCallback, shared_mailbox, shared_mailbox_with_dead_letters, shared_priority_mailbox,
 };
 
 /// Priority lane assigned to a user message in a prioritized mailbox.
@@ -205,6 +205,23 @@ pub enum MailboxItem<M> {
     User(M),
 }
 
+/// Compact item returned by hot-path exclusive-borrow mailbox receive methods.
+///
+/// Cold [`SystemSignal`] variants and attached W3C [`TraceContext`] payloads are boxed so
+/// untraced user-message delivery stays compact (`size_of::<M>() + tag`, fitting in CPU
+/// registers for small message types instead of copying full system/trace structs).
+#[derive(Debug)]
+pub enum MailboxRecvItem<M> {
+    /// User-defined protocol message with no attached [`TraceContext`].
+    User(M),
+    /// User-defined protocol message carrying an attached W3C [`TraceContext`].
+    UserTraced(Box<(M, TraceContext)>),
+    /// High-priority control signal.
+    System(Box<SystemSignal>),
+    /// Mailbox is closed or finished draining (returned by async receive methods).
+    Closed,
+}
+
 #[derive(Debug, Default)]
 struct StashTraces {
     stashed: VecDeque<Option<TraceContext>>,
@@ -346,6 +363,22 @@ impl<M> StashBuffer<M> {
 /// priority control lane (enabling zero-relay cross-core `ctx.watch`).
 pub type SendSignalSender = Arc<dyn Fn(SystemSignal) + Send + Sync>;
 
+/// Type-erased actor mailbox control and observability handle obtained via
+/// zero-allocation unsized coercion from [`LocalMailboxTx`] or `SharedMailboxTx`.
+pub trait TrackedMailbox {
+    /// Returns a point-in-time snapshot of mailbox depth and counters.
+    fn metrics(&self) -> MailboxMetrics;
+
+    /// Queues an out-of-band Erlang `sys:get_status` inspection probe.
+    fn request_sys_status(&self, reply: ReplyTo<ActorSysStatus>) -> bool;
+
+    /// Marks the mailbox draining and requests a graceful stop after queued messages finish.
+    fn drain_and_stop(&self);
+
+    /// Sends a high-priority [`SystemSignal::Kill`] immediately.
+    fn kill(&self);
+}
+
 /// Erased self-message sender backing actor-local timers (`schedule_once` / `schedule_interval`)
 /// and `pipe_to_self` identically for both [`LocalMailboxRx`] and cross-core `SharedMailboxRx`.
 pub trait SelfMsgSender<M> {
@@ -441,9 +474,97 @@ pub trait MailboxReceiver<M> {
         }
     }
 
+    /// Exclusive-borrow variant of [`Self::try_recv_into`] allowing single-consumer
+    /// mailboxes (such as `SharedMailboxRx`) to pop from their local batch without
+    /// acquiring an uncontended mutex.
+    #[inline]
+    fn try_recv_into_mut(
+        &mut self,
+        trace_out: &mut Option<TraceContext>,
+    ) -> Result<Option<M>, Box<SystemSignal>> {
+        self.try_recv_into(trace_out)
+    }
+
+    /// Hot-loop batch dequeue returning a compact [`MailboxRecvItem`] without stack-allocating
+    /// an `Option<TraceContext>` on untraced messages.
+    ///
+    /// Implementations may defer cross-core capacity credit release across consecutive batch
+    /// pops; callers using this method MUST invoke [`Self::flush_local_credit`] before
+    /// suspending, yielding, parking, or returning from the receive loop.
+    #[inline]
+    fn try_recv_batch_item(&mut self) -> Option<MailboxRecvItem<M>> {
+        let mut trace = None;
+        match self.try_recv_into_mut(&mut trace) {
+            Ok(Some(msg)) => match trace {
+                None => Some(MailboxRecvItem::User(msg)),
+                Some(tc) => Some(MailboxRecvItem::UserTraced(Box::new((msg, tc)))),
+            },
+            Ok(None) => None,
+            Err(sig) => Some(MailboxRecvItem::System(sig)),
+        }
+    }
+
+    /// Flushes any deferred consumer batch capacity credit accumulated by
+    /// [`Self::try_recv_batch_item`] and wakes blocked producers if space became available.
+    #[inline]
+    fn flush_local_credit(&mut self) {}
+
     /// Asynchronously waits for the next mailbox item alongside its optional W3C [`TraceContext`].
     fn recv_traced(&self) -> impl Future<Output = Option<(MailboxItem<M>, Option<TraceContext>)>> {
         async { self.recv().await.map(|item| (item, None)) }
+    }
+
+    /// Exclusive-borrow variant of [`Self::recv_traced`] allowing single-consumer
+    /// mailboxes to refill their local batch in a single lock acquisition and record
+    /// whether the mailbox became empty after dequeueing.
+    #[inline]
+    fn recv_traced_mut(
+        &mut self,
+    ) -> impl Future<Output = Option<(MailboxItem<M>, Option<TraceContext>)>> {
+        self.recv_traced()
+    }
+
+    /// Compact exclusive-borrow async receive returning [`MailboxRecvItem`] directly
+    /// without copying large `SystemSignal` or `Option<TraceContext>` frames on user messages.
+    #[inline]
+    fn recv_into_mut(&mut self) -> impl Future<Output = MailboxRecvItem<M>> {
+        async move {
+            match self.recv_traced_mut().await {
+                Some((MailboxItem::User(msg), None)) => MailboxRecvItem::User(msg),
+                Some((MailboxItem::User(msg), Some(tc))) => {
+                    MailboxRecvItem::UserTraced(Box::new((msg, tc)))
+                }
+                Some((MailboxItem::System(sig), _)) => MailboxRecvItem::System(Box::new(sig)),
+                None => MailboxRecvItem::Closed,
+            }
+        }
+    }
+
+    /// Returns `true` when the most recent [`Self::recv_traced_mut`] observed no
+    /// remaining buffered or queued items, allowing the runner to skip a redundant
+    /// non-blocking poll lock before returning to [`Self::recv_traced_mut`].
+    #[inline]
+    fn was_empty_after_recv(&mut self) -> bool {
+        false
+    }
+
+    /// Returns a zero-extra-allocation [`SharedMailboxTx<M>`] clone plus type-erasure
+    /// function pointers when backed by a `SharedMailboxRx`, avoiding eager `Rc`/`Arc`
+    /// closure allocations at actor spawn.
+    #[cfg(feature = "std")]
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    fn self_shared_tx_erased(
+        &self,
+    ) -> Option<(
+        SharedMailboxTx<M>,
+        fn(&SharedMailboxTx<M>) -> Arc<dyn core::any::Any + Send + Sync>,
+        fn(&SharedMailboxTx<M>) -> SendSignalSender,
+    )>
+    where
+        M: 'static,
+    {
+        None
     }
 
     /// Drains pending out-of-band Erlang `sys:get_status` inspection queries waiting on this mailbox.
