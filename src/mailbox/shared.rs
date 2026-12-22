@@ -326,16 +326,14 @@ impl<M> SharedMailboxInner<M> {
     fn lock_state(&self) -> MutexGuard<'_, SharedMailboxState<M>> {
         #[cfg(not(loom))]
         {
-            match self.state.0.try_lock() {
-                Ok(guard) => return guard,
-                Err(std::sync::TryLockError::Poisoned(e)) => return e.into_inner(),
-                Err(std::sync::TryLockError::WouldBlock) => {}
+            if let Some(guard) = self.state.0.try_lock() {
+                return guard;
             }
             self.lock_state_contended()
         }
         #[cfg(loom)]
         {
-            self.state.0.lock().unwrap_or_else(|e| e.into_inner())
+            self.state.0.lock()
         }
     }
 
@@ -348,14 +346,12 @@ impl<M> SharedMailboxInner<M> {
             for _ in 0..spins {
                 core::hint::spin_loop();
             }
-            match self.state.0.try_lock() {
-                Ok(guard) => return guard,
-                Err(std::sync::TryLockError::Poisoned(e)) => return e.into_inner(),
-                Err(std::sync::TryLockError::WouldBlock) => {}
+            if let Some(guard) = self.state.0.try_lock() {
+                return guard;
             }
             spins <<= 1;
         }
-        self.state.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.state.0.lock()
     }
 
     #[inline]
@@ -1684,9 +1680,9 @@ impl<M> SharedMailboxRx<M> {
     fn flush_local_credit_inner(&mut self) {
         let n = {
             #[cfg(not(loom))]
-            let local = self.local.get_mut().unwrap_or_else(|e| e.into_inner());
+            let local = self.local.get_mut();
             #[cfg(loom)]
-            let mut local_guard = self.local.lock().unwrap_or_else(|e| e.into_inner());
+            let mut local_guard = self.local.lock();
             #[cfg(loom)]
             let local = &mut *local_guard;
             local.take_unflushed()
@@ -1710,9 +1706,9 @@ impl<M> SharedMailboxRx<M> {
         let flush_stride = self.inner.flush_stride;
         let (item, flush_n) = {
             #[cfg(not(loom))]
-            let local = self.local.get_mut().unwrap_or_else(|e| e.into_inner());
+            let local = self.local.get_mut();
             #[cfg(loom)]
-            let mut local_guard = self.local.lock().unwrap_or_else(|e| e.into_inner());
+            let mut local_guard = self.local.lock();
             #[cfg(loom)]
             let local = &mut *local_guard;
 
@@ -1743,9 +1739,9 @@ impl<M> SharedMailboxRx<M> {
         let shrink = self.inner.shrink_threshold;
         let (msg, dec) = {
             #[cfg(not(loom))]
-            let local = self.local.get_mut().unwrap_or_else(|e| e.into_inner());
+            let local = self.local.get_mut();
             #[cfg(loom)]
-            let mut local_guard = self.local.lock().unwrap_or_else(|e| e.into_inner());
+            let mut local_guard = self.local.lock();
             #[cfg(loom)]
             let local = &mut *local_guard;
 
@@ -1772,7 +1768,7 @@ impl<M> SharedMailboxRx<M> {
             return None;
         }
         let (msg, wake_sender) = {
-            let mut local = self.local.lock().unwrap_or_else(|e| e.into_inner());
+            let mut local = self.local.lock();
             if self.inner.has_system.load(Ordering::Acquire) {
                 return None;
             }
@@ -1880,9 +1876,9 @@ impl<M> SharedMailboxRx<M> {
         let inner = &self.inner;
         let (res, wakes) = {
             #[cfg(not(loom))]
-            let local = self.local.get_mut().unwrap_or_else(|e| e.into_inner());
+            let local = self.local.get_mut();
             #[cfg(loom)]
-            let mut local_guard = self.local.lock().unwrap_or_else(|e| e.into_inner());
+            let mut local_guard = self.local.lock();
             #[cfg(loom)]
             let local = &mut *local_guard;
 
@@ -1935,9 +1931,9 @@ impl<M> SharedMailboxRx<M> {
         let inner = &self.inner;
         let (res, wakes) = {
             #[cfg(not(loom))]
-            let local = self.local.get_mut().unwrap_or_else(|e| e.into_inner());
+            let local = self.local.get_mut();
             #[cfg(loom)]
-            let mut local_guard = self.local.lock().unwrap_or_else(|e| e.into_inner());
+            let mut local_guard = self.local.lock();
             #[cfg(loom)]
             let local = &mut *local_guard;
 
@@ -2028,7 +2024,7 @@ impl<M> SharedMailboxRx<M> {
 
         // Canonical lock order: `local` BEFORE `inner.state`.
         let (res, wakes) = {
-            let mut local = self.local.lock().unwrap_or_else(|e| e.into_inner());
+            let mut local = self.local.lock();
             let mut state = self.inner.lock_state();
             let flushed = local.take_unflushed();
             if flushed > 0 {
@@ -2087,9 +2083,9 @@ impl<M> SharedMailboxRx<M> {
         let shrink = self.inner.shrink_threshold;
         let (item, dec) = {
             #[cfg(not(loom))]
-            let local = self.local.get_mut().unwrap_or_else(|e| e.into_inner());
+            let local = self.local.get_mut();
             #[cfg(loom)]
-            let mut local_guard = self.local.lock().unwrap_or_else(|e| e.into_inner());
+            let mut local_guard = self.local.lock();
             #[cfg(loom)]
             let local = &mut *local_guard;
 
@@ -2117,9 +2113,9 @@ impl<M> SharedMailboxRx<M> {
         let inner = &self.inner;
         let outcome = {
             #[cfg(not(loom))]
-            let local = self.local.get_mut().unwrap_or_else(|e| e.into_inner());
+            let local = self.local.get_mut();
             #[cfg(loom)]
-            let mut local_guard = self.local.lock().unwrap_or_else(|e| e.into_inner());
+            let mut local_guard = self.local.lock();
             #[cfg(loom)]
             let local = &mut *local_guard;
 
@@ -2217,17 +2213,11 @@ impl<M> SharedMailboxRx<M> {
         if let Some(msg) = self.try_pop_local_fast_into_mut(&mut fast_trace) {
             #[cfg(not(loom))]
             {
-                self.local
-                    .get_mut()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .drained_empty = false;
+                self.local.get_mut().drained_empty = false;
             }
             #[cfg(loom)]
             {
-                self.local
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .drained_empty = false;
+                self.local.lock().drained_empty = false;
             }
             *token = None;
             return Poll::Ready(Some((MailboxItem::User(msg), fast_trace)));
@@ -2236,9 +2226,9 @@ impl<M> SharedMailboxRx<M> {
         let inner = &self.inner;
         let outcome = {
             #[cfg(not(loom))]
-            let local = self.local.get_mut().unwrap_or_else(|e| e.into_inner());
+            let local = self.local.get_mut();
             #[cfg(loom)]
-            let mut local_guard = self.local.lock().unwrap_or_else(|e| e.into_inner());
+            let mut local_guard = self.local.lock();
             #[cfg(loom)]
             let local = &mut *local_guard;
 
@@ -2403,7 +2393,7 @@ impl<M> SharedMailboxRx<M> {
 
         // Canonical lock order: `local` BEFORE `inner.state`.
         let outcome = {
-            let mut local = self.local.lock().unwrap_or_else(|e| e.into_inner());
+            let mut local = self.local.lock();
             let mut state = self.inner.lock_state();
             let flushed = local.take_unflushed();
             if flushed > 0 {
@@ -2501,7 +2491,7 @@ impl<M> SharedMailboxRx<M> {
             sys_queries,
         ) = {
             // Canonical lock order: `local` BEFORE `inner.state`.
-            let mut local = self.local.lock().unwrap_or_else(|e| e.into_inner());
+            let mut local = self.local.lock();
             let mut state = self.inner.lock_state();
             if state.is_closed() {
                 return;
@@ -2975,17 +2965,11 @@ impl<M: Send + 'static> MailboxReceiver<M> for SharedMailboxRx<M> {
     fn was_empty_after_recv(&mut self) -> bool {
         #[cfg(not(loom))]
         {
-            self.local
-                .get_mut()
-                .unwrap_or_else(|e| e.into_inner())
-                .drained_empty
+            self.local.get_mut().drained_empty
         }
         #[cfg(loom)]
         {
-            self.local
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .drained_empty
+            self.local.lock().drained_empty
         }
     }
 

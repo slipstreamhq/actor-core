@@ -361,7 +361,6 @@ impl<T> Drop for HeirGuard<T> {
     }
 }
 
-#[cfg(feature = "std")]
 mod shared {
     use core::{
         fmt,
@@ -393,10 +392,7 @@ mod shared {
     impl<T> Drop for SharedInitReservation<'_, T> {
         fn drop(&mut self) {
             if self.armed {
-                self.slot
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .checked_out = false;
+                self.slot.lock().checked_out = false;
             }
         }
     }
@@ -426,7 +422,7 @@ mod shared {
 
     impl<T> fmt::Debug for SharedHeirSlot<T> {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let state = self.inner.lock();
             f.debug_struct("SharedHeirSlot")
                 .field("has_value", &state.value.is_some())
                 .field("checked_out", &state.checked_out)
@@ -460,7 +456,7 @@ mod shared {
 
         /// Attempts to claim exclusive ownership of the stored state if present.
         pub fn try_claim(&self) -> Result<Option<SharedHeirGuard<T>>, HeirError> {
-            let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.inner.lock();
             if state.checked_out {
                 return Err(HeirError::AlreadyClaimed);
             }
@@ -481,7 +477,7 @@ mod shared {
             init: impl FnOnce() -> T,
         ) -> Result<SharedHeirGuard<T>, HeirError> {
             {
-                let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let mut state = self.inner.lock();
                 if state.checked_out {
                     return Err(HeirError::AlreadyClaimed);
                 }
@@ -518,7 +514,7 @@ mod shared {
 
         /// Replaces the stored value when not currently checked out, returning the previous value.
         pub fn put(&self, value: T) -> Result<Option<T>, HeirError> {
-            let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.inner.lock();
             if state.checked_out {
                 return Err(HeirError::AlreadyClaimed);
             }
@@ -527,7 +523,7 @@ mod shared {
 
         /// Extracts and removes the stored value when not currently checked out.
         pub fn take(&self) -> Result<Option<T>, HeirError> {
-            let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.inner.lock();
             if state.checked_out {
                 return Err(HeirError::AlreadyClaimed);
             }
@@ -537,29 +533,19 @@ mod shared {
         /// Returns `true` if a live [`SharedHeirGuard`] currently holds exclusive ownership.
         #[inline]
         pub fn is_claimed(&self) -> bool {
-            self.inner
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .checked_out
+            self.inner.lock().checked_out
         }
 
         /// Returns `true` if the slot currently holds an unclaimed value ready for handover.
         #[inline]
         pub fn has_value(&self) -> bool {
-            self.inner
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .value
-                .is_some()
+            self.inner.lock().value.is_some()
         }
 
         /// Returns the total number of times a dropped [`SharedHeirGuard`] returned state to this slot.
         #[inline]
         pub fn handovers(&self) -> u64 {
-            self.inner
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .handovers
+            self.inner.lock().handovers
         }
     }
 
@@ -586,10 +572,7 @@ mod shared {
         /// Detaches and returns the owned value permanently without returning it to the slot.
         pub fn into_inner(mut self) -> T {
             let value = self.value.take().expect("SharedHeirGuard always holds value");
-            self.slot
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .checked_out = false;
+            self.slot.lock().checked_out = false;
             value
         }
     }
@@ -617,7 +600,7 @@ mod shared {
     impl<T> Drop for SharedHeirGuard<T> {
         fn drop(&mut self) {
             if let Some(val) = self.value.take() {
-                let mut state = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+                let mut state = self.slot.lock();
                 state.value = Some(val);
                 state.checked_out = false;
                 state.handovers = state.handovers.saturating_add(1);
@@ -626,5 +609,4 @@ mod shared {
     }
 }
 
-#[cfg(feature = "std")]
 pub use shared::{SharedHeirGuard, SharedHeirSlot};

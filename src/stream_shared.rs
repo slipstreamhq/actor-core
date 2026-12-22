@@ -1,18 +1,17 @@
 //! Runtime-agnostic cross-shard `Send + Sync` streaming coordination primitives
 //! ([`SharedKillSwitch`] and [`SharedSourceQueue`]).
 //!
-//! These primitives back multi-shard streaming pipelines on any `std` async runtime
-//! without depending on a specific executor, and are verified directly under Loom
-//! DPOR via `#[cfg(loom)]`.
+//! These primitives back multi-shard streaming pipelines on any `#![no_std]` or `std`
+//! async runtime without depending on a specific executor, and are verified directly under
+//! Loom DPOR via `#[cfg(loom)]`.
 
-use alloc::{boxed::Box, collections::VecDeque, string::String, vec::Vec};
+use alloc::{boxed::Box, collections::VecDeque, string::String, sync::Arc, vec::Vec};
 use core::{
     fmt,
     future::Future,
     pin::Pin,
     task::{Context, Poll, Waker},
 };
-use std::sync::Arc;
 
 use crate::{
     stream::{ProduceOutput, ProducerMsg, StageChannel, StageProducer, StreamEnvelope},
@@ -49,7 +48,7 @@ impl Default for SharedKillSwitch {
 
 impl fmt::Debug for SharedKillSwitch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let state = self.inner.lock();
         f.debug_struct("SharedKillSwitch")
             .field("triggered", &state.triggered)
             .field("attached", &state.callbacks.len())
@@ -77,7 +76,7 @@ impl SharedKillSwitch {
     /// Attaches an arbitrary `Send` cancellation callback triggered by [`Self::shutdown`].
     pub fn attach_fn(&self, cancel: impl FnOnce() + Send + 'static) {
         let already_triggered = {
-            let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.inner.lock();
             if state.triggered {
                 true
             } else {
@@ -93,7 +92,7 @@ impl SharedKillSwitch {
     /// Triggers cancellation across all attached pipelines (releases mutex before running callbacks).
     pub fn shutdown(&self) {
         let callbacks = {
-            let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.inner.lock();
             state.triggered = true;
             core::mem::take(&mut state.callbacks)
         };
@@ -105,20 +104,13 @@ impl SharedKillSwitch {
     /// Returns `true` if [`Self::shutdown`] has already been triggered.
     #[inline]
     pub fn is_triggered(&self) -> bool {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .triggered
+        self.inner.lock().triggered
     }
 
     /// Returns the number of currently pending attached callbacks.
     #[inline]
     pub fn attached_count(&self) -> usize {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .callbacks
-            .len()
+        self.inner.lock().callbacks.len()
     }
 }
 
@@ -153,7 +145,7 @@ impl<T, A> Clone for SharedSourceQueue<T, A> {
 
 impl<T, A> fmt::Debug for SharedSourceQueue<T, A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let s = self.state.lock();
         f.debug_struct("SharedSourceQueue")
             .field("len", &s.items.len())
             .field("capacity", &s.capacity)
@@ -170,7 +162,7 @@ pub struct SharedQueueProducer<T, A = ()> {
 
 impl<T, A> fmt::Debug for SharedQueueProducer<T, A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let s = self.state.lock();
         f.debug_struct("SharedQueueProducer")
             .field("buffered", &s.items.len())
             .finish()
@@ -180,7 +172,7 @@ impl<T, A> fmt::Debug for SharedQueueProducer<T, A> {
 impl<T, A> Drop for SharedQueueProducer<T, A> {
     fn drop(&mut self) {
         let wakers: Vec<Waker> = {
-            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut s = self.state.lock();
             s.closed = true;
             s.waiters.drain(..).map(|(_, w)| w).collect()
         };
@@ -221,7 +213,7 @@ impl<T, A> SharedSourceQueue<T, A> {
     pub fn bind_notifier(&self, notify: impl Fn() + Send + Sync + 'static) {
         let notifier: ProducerNotifier = Arc::new(notify);
         let should_wake = {
-            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut s = self.state.lock();
             s.producer_notify = Some(Arc::clone(&notifier));
             !s.items.is_empty() || s.completed || s.fail_reason.is_some()
         };
@@ -247,7 +239,7 @@ impl<T, A> SharedSourceQueue<T, A> {
         env: StreamEnvelope<T, A>,
     ) -> Result<(), QueueOfferError<StreamEnvelope<T, A>>> {
         let wake_prod = {
-            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut s = self.state.lock();
             if s.closed || s.completed || s.fail_reason.is_some() {
                 return Err(QueueOfferError::Closed(env));
             }
@@ -288,7 +280,7 @@ impl<T, A> SharedSourceQueue<T, A> {
     /// Marks clean end-of-stream so the pipeline drains buffered items and completes.
     pub fn complete(&self) {
         let (wake_prod, wakers): (Option<ProducerNotifier>, Vec<Waker>) = {
-            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut s = self.state.lock();
             s.completed = true;
             let ws = s.waiters.drain(..).map(|(_, w)| w).collect();
             (s.producer_notify.clone(), ws)
@@ -304,7 +296,7 @@ impl<T, A> SharedSourceQueue<T, A> {
     /// Terminates the queue with an error reason propagated through the producer.
     pub fn fail(&self, reason: impl Into<String>) {
         let (wake_prod, wakers): (Option<ProducerNotifier>, Vec<Waker>) = {
-            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut s = self.state.lock();
             if s.fail_reason.is_none() {
                 s.fail_reason = Some(reason.into());
             }
@@ -322,21 +314,13 @@ impl<T, A> SharedSourceQueue<T, A> {
     /// Returns the number of currently buffered items waiting for downstream demand.
     #[inline]
     pub fn len(&self) -> usize {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .items
-            .len()
+        self.state.lock().items.len()
     }
 
     /// Returns `true` if no items are currently buffered.
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .items
-            .is_empty()
+        self.state.lock().items.is_empty()
     }
 }
 
@@ -364,7 +348,7 @@ impl<T, A> Future for SharedQueueOfferFuture<T, A> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         let wake_prod = {
-            let mut s = this.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut s = this.state.lock();
             if s.closed || s.completed || s.fail_reason.is_some() {
                 if let Some(id) = this.waiter_id.take() {
                     s.waiters.retain(|(wid, _)| *wid != id);
@@ -428,7 +412,7 @@ impl<T, A> Future for SharedQueueOfferFuture<T, A> {
 impl<T, A> Drop for SharedQueueOfferFuture<T, A> {
     fn drop(&mut self) {
         let handoff = {
-            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut s = self.state.lock();
             if let Some(id) = self.waiter_id.take() {
                 s.waiters.retain(|(wid, _)| *wid != id);
             }
@@ -451,7 +435,7 @@ impl<T: Send + 'static, A: Send + 'static> StageProducer for SharedQueueProducer
 
     async fn produce(&mut self, demand: usize) -> Result<ProduceOutput<T, A>, Self::Error> {
         let (out, wakers): (Result<ProduceOutput<T, A>, String>, Vec<Waker>) = {
-            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut s = self.state.lock();
             if let Some(reason) = s.fail_reason.clone() {
                 (Err(reason), Vec::new())
             } else if !s.items.is_empty() {

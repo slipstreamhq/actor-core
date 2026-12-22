@@ -7,7 +7,6 @@
 //!    message arrives) while enforcing logical capacity bounds and backpressure.
 
 pub mod local;
-#[cfg(feature = "std")]
 pub mod shared;
 
 use alloc::{boxed::Box, collections::VecDeque, rc::Rc, sync::Arc, vec::Vec};
@@ -26,7 +25,6 @@ pub use local::{
     LocalRecvSystemFuture, LocalRecvTracedFuture, LocalSendFuture, local_mailbox,
     local_mailbox_with_dead_letters, local_priority_mailbox,
 };
-#[cfg(feature = "std")]
 pub use shared::{
     SharedKillFuture, SharedMailboxRx, SharedMailboxTx, SharedRecvFuture, SharedRecvIntoMutFuture,
     SharedRecvSystemFuture, SharedRecvTracedFuture, SharedRecvTracedMutFuture, SharedSendFuture,
@@ -398,7 +396,7 @@ pub trait SelfMsgSender<M> {
 /// Receiving side of a dual-lane actor mailbox.
 ///
 /// Implemented by [`LocalMailboxRx<M>`] (zero-atomic intra-core) and by
-/// `SharedMailboxRx<M>` (behind `feature = "std"` for cross-core waking), allowing
+/// [`SharedMailboxRx<M>`] (cross-core waking in both `#![no_std]` and `std`), allowing
 /// the same cooperative actor runner to drive both identically.
 pub trait MailboxReceiver<M> {
     /// Non-blockingly dequeues the next pending [`SystemSignal`], if any.
@@ -549,9 +547,8 @@ pub trait MailboxReceiver<M> {
     }
 
     /// Returns a zero-extra-allocation [`SharedMailboxTx<M>`] clone plus type-erasure
-    /// function pointers when backed by a `SharedMailboxRx`, avoiding eager `Rc`/`Arc`
+    /// function pointers when backed by a [`SharedMailboxRx`], avoiding eager `Rc`/`Arc`
     /// closure allocations at actor spawn.
-    #[cfg(feature = "std")]
     #[inline]
     #[allow(clippy::type_complexity)]
     fn self_shared_tx_erased(

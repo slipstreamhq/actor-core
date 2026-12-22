@@ -2008,13 +2008,11 @@ impl LocalPipelineHandle {
     }
 
     /// Queries live [`StageMetrics`] from the producer stage.
-    #[cfg(feature = "std")]
     pub async fn producer_metrics(&self) -> Result<StageMetrics, crate::error::AskError> {
         self.producer.ask(ProducerMsg::Metrics).await
     }
 
     /// Queries live [`StageMetrics`] from the processor stage (`None` for 2-stage pipelines).
-    #[cfg(feature = "std")]
     pub async fn processor_metrics(&self) -> Option<Result<StageMetrics, crate::error::AskError>> {
         let f = self.processor_metrics.as_ref()?;
         let (reply, rx) = ReplyTo::channel();
@@ -2025,7 +2023,6 @@ impl LocalPipelineHandle {
     }
 
     /// Queries live [`StageMetrics`] from the batch sink stage.
-    #[cfg(feature = "std")]
     pub async fn sink_metrics(&self) -> Result<StageMetrics, crate::error::AskError> {
         let (reply, rx) = ReplyTo::channel();
         if (self.sink_metrics)(reply).is_err() {

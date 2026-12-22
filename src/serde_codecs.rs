@@ -124,10 +124,11 @@ where
     decode_reply(ctx, corr_id, PostcardCodec::new())
 }
 
-/// Human-readable JSON [`Codec`] backed by `serde_json` (`std` + `serde-json` feature).
+/// Human-readable `#![no_std]`-compatible JSON [`Codec`] backed by `serde_json`
+/// (`serde-json` feature).
 ///
 /// Enforces a configurable byte ceiling (`max_bytes`, default [`DEFAULT_MAX_CODEC_BYTES`])
-/// and rolls back `out` atomically if serialization fails.
+/// and leaves `out` untouched if serialization fails or exceeds `max_bytes`.
 #[cfg(feature = "serde-json")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct JsonCodec {
@@ -170,19 +171,16 @@ where
     T: Serialize + DeserializeOwned,
 {
     fn encode(&self, value: &T, out: &mut Vec<u8>) -> Result<(), CodecError> {
-        let start_len = out.len();
-        if let Err(err) = serde_json::to_writer(&mut *out, value) {
-            out.truncate(start_len);
-            return Err(CodecError::new(format!("json encode failed: {err}")));
-        }
-        let written = out.len() - start_len;
-        if written > self.max_bytes {
-            out.truncate(start_len);
+        let encoded = serde_json::to_vec(value)
+            .map_err(|err| CodecError::new(format!("json encode failed: {err}")))?;
+        if encoded.len() > self.max_bytes {
             return Err(CodecError::new(format!(
-                "json payload length {written} exceeds max_bytes ({})",
+                "json payload length {} exceeds max_bytes ({})",
+                encoded.len(),
                 self.max_bytes
             )));
         }
+        out.extend_from_slice(&encoded);
         Ok(())
     }
 

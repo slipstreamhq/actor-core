@@ -222,26 +222,10 @@ pub trait ReplySink<R>: Send {
 
 mod shared {
     use super::*;
-    #[cfg(all(feature = "std", loom))]
-    use loom::sync::{Arc, Mutex};
-    #[cfg(all(feature = "std", not(loom)))]
-    use std::sync::{Arc, Mutex};
-    #[cfg(feature = "std")]
-    use spin as _;
-    #[cfg(not(feature = "std"))]
-    use alloc::sync::Arc;
-    #[cfg(not(feature = "std"))]
-    use spin::Mutex;
+    use crate::sync_loom::{Arc, Mutex};
 
-    #[cfg(feature = "std")]
     #[inline]
-    fn lock_state<R>(m: &Mutex<SharedOneshotState<R>>) -> impl core::ops::DerefMut<Target = SharedOneshotState<R>> + '_ {
-        m.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    #[cfg(not(feature = "std"))]
-    #[inline]
-    fn lock_state<R>(m: &Mutex<SharedOneshotState<R>>) -> impl core::ops::DerefMut<Target = SharedOneshotState<R>> + '_ {
+    fn lock_state<R>(m: &Mutex<SharedOneshotState<R>>) -> crate::sync_loom::MutexGuard<'_, SharedOneshotState<R>> {
         m.lock()
     }
 

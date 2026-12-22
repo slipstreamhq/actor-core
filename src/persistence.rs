@@ -490,7 +490,6 @@ impl<'a, P: PersistentActor> PersistContext<'a, P> {
 
     /// Returns this actor's cross-shard [`SharedMailboxTx`](crate::mailbox::SharedMailboxTx)
     /// if it is backed by a `SharedMailbox`.
-    #[cfg(feature = "std")]
     #[inline]
     pub fn self_shared_tx(&self) -> Option<crate::mailbox::SharedMailboxTx<P::Command>>
     where

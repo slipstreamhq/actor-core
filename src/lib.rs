@@ -51,11 +51,10 @@ pub mod stream_dsl;
 pub mod stream_graph;
 #[cfg(feature = "stream")]
 pub mod stream_ops;
-#[cfg(all(feature = "std", feature = "stream"))]
+#[cfg(feature = "stream")]
 pub mod stream_shared;
 pub mod supervision;
 pub mod supervisor;
-#[cfg(feature = "std")]
 mod sync_loom;
 pub mod testkit;
 pub mod timer;
@@ -76,15 +75,19 @@ pub use crate::{
         ShardError, TrySendError,
     },
     fsm::{FsmAdapter, FsmConfig, FsmContext, FsmEffect, FsmEnterEffect, StateMachineActor},
-    heir::{HeirError, HeirGuard, HeirSlot, LocalPersistentTerm},
+    heir::{HeirError, HeirGuard, HeirSlot, LocalPersistentTerm, SharedHeirGuard, SharedHeirSlot},
     id::{ActorId, ActorIdGenerator, Incarnation, LocalId, NodeId, ShardId, WatcherId},
     lambda::{AsyncFnActor, FnActor, FnContext},
     mailbox::{
         DeadLetterHook, DownEvent, LocalKillFuture, LocalMailboxRx, LocalMailboxTx,
         LocalRecvIntoMutFuture, LocalRecvTracedFuture, MailboxConfig, MailboxItem, MailboxMetrics,
         MailboxReceiver, MailboxRecvItem, MessagePriority, OverflowPolicy, SelfMsgSender,
-        SendDeadLetterHook, SendSignalSender, StashBuffer, SystemSignal, TrackedMailbox,
-        local_mailbox, local_mailbox_with_dead_letters, local_priority_mailbox,
+        SendDeadLetterHook, SendSignalSender, SharedKillFuture, SharedMailboxRx, SharedMailboxTx,
+        SharedRecvFuture, SharedRecvIntoMutFuture, SharedRecvSystemFuture, SharedRecvTracedFuture,
+        SharedRecvTracedMutFuture, SharedSendFuture, SharedWatchCallback, StashBuffer,
+        SystemSignal, TrackedMailbox, local_mailbox, local_mailbox_with_dead_letters,
+        local_priority_mailbox, shared_mailbox, shared_mailbox_with_dead_letters,
+        shared_priority_mailbox,
     },
     observer::{
         ActorMailboxEntry, ActorSysStatus, ClusterObserverSnapshot, EntityLifecycleState,
@@ -224,18 +227,11 @@ pub use crate::{
 
 #[cfg(feature = "std")]
 pub use crate::{
-    heir::{SharedHeirGuard, SharedHeirSlot},
-    mailbox::{
-        SharedKillFuture, SharedMailboxRx, SharedMailboxTx, SharedRecvFuture,
-        SharedRecvIntoMutFuture, SharedRecvSystemFuture, SharedRecvTracedFuture,
-        SharedRecvTracedMutFuture, SharedSendFuture, SharedWatchCallback, shared_mailbox,
-        shared_mailbox_with_dead_letters, shared_priority_mailbox,
-    },
     panic::StdPanicBoundary,
     trace::{TraceScopeGuard, enter_trace_context, with_trace_context},
 };
 
-#[cfg(all(feature = "std", feature = "stream"))]
+#[cfg(feature = "stream")]
 pub use crate::stream_shared::{
     SharedCancelHandle, SharedKillSwitch, SharedQueueOfferFuture, SharedQueueProducer,
     SharedSourceQueue, shared_source_queue,
@@ -269,3 +265,165 @@ pub mod __private {
 
 #[cfg(feature = "serde-json")]
 pub use crate::serde_codecs::{JsonCodec, decode_reply_json, encode_reply_json};
+
+#[cfg(test)]
+mod nostd_shared_tests {
+    use super::*;
+    use alloc::vec::Vec;
+
+    #[test]
+    fn shared_mailbox_works_without_std_feature() {
+        let (tx, mut rx) = shared_mailbox::<u32>(
+            ActorId::new(NodeId(1), ShardId(0), LocalId(1)),
+            MailboxConfig::bounded(4),
+        );
+        assert!(tx.try_send(10).is_ok());
+        assert!(tx.try_send(20).is_ok());
+        assert!(tx.send_system(SystemSignal::Inspect).is_ok());
+
+        // System signal preempts user messages.
+        assert_eq!(rx.try_recv_system(), Some(SystemSignal::Inspect));
+
+        let mut trace = None;
+        assert_eq!(rx.try_recv_into_mut(&mut trace).unwrap(), Some(10));
+        assert_eq!(rx.try_recv_into_mut(&mut trace).unwrap(), Some(20));
+        assert_eq!(rx.try_recv_into_mut(&mut trace).unwrap(), None);
+
+        // Multi-thread contention directly exercises the spin::Mutex path under --no-default-features.
+        let threads: Vec<_> = (0..4u32)
+            .map(|t| {
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    for i in 0..64u32 {
+                        let val = t * 1000 + i;
+                        loop {
+                            match tx.try_send(val) {
+                                Ok(()) => break,
+                                Err(TrySendError::Full(_)) => std::thread::yield_now(),
+                                Err(other) => panic!("unexpected send error: {other:?}"),
+                            }
+                        }
+                    }
+                })
+            })
+            .collect();
+
+        let mut received = Vec::with_capacity(256);
+        while received.len() < 256 {
+            if let Some(MailboxRecvItem::User(v)) = rx.try_recv_batch_item() {
+                received.push(v);
+            } else {
+                rx.flush_local_credit();
+                std::thread::yield_now();
+            }
+        }
+        rx.flush_local_credit();
+        for h in threads {
+            h.join().unwrap();
+        }
+        received.sort_unstable();
+        assert_eq!(received.len(), 256);
+        assert_eq!(received.first(), Some(&0));
+        assert_eq!(received.last(), Some(&3063));
+    }
+
+    #[test]
+    fn shared_heir_slot_handover_works_without_std_feature() {
+        let slot = SharedHeirSlot::with_value(alloc::vec![1u32, 2, 3]);
+        assert!(slot.has_value());
+        assert!(!slot.is_claimed());
+        {
+            let mut guard = slot.try_claim().unwrap().unwrap();
+            assert!(slot.is_claimed());
+            assert_eq!(slot.try_claim().unwrap_err(), HeirError::AlreadyClaimed);
+            guard.push(4);
+        }
+        assert_eq!(slot.handovers(), 1);
+        let guard = slot.try_claim().unwrap().unwrap();
+        assert_eq!(*guard, [1, 2, 3, 4]);
+        let detached = guard.into_inner();
+        assert_eq!(detached, [1, 2, 3, 4]);
+        assert!(!slot.is_claimed());
+        assert!(!slot.has_value());
+    }
+
+    #[cfg(feature = "stream")]
+    #[test]
+    fn stream_shared_primitives_work_without_std_feature() {
+        use alloc::sync::Arc;
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let ks = SharedKillSwitch::new();
+        {
+            let hits = Arc::clone(&hits);
+            ks.attach_fn(move || {
+                hits.fetch_add(1, Ordering::Relaxed);
+            });
+        }
+        assert_eq!(ks.attached_count(), 1);
+        ks.shutdown();
+        assert!(ks.is_triggered());
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+        // Attaching after shutdown fires immediately.
+        {
+            let hits = Arc::clone(&hits);
+            ks.attach_fn(move || {
+                hits.fetch_add(1, Ordering::Relaxed);
+            });
+        }
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+
+        let (q, mut prod) = shared_source_queue::<u32, ()>(2, QueueOverflowPolicy::Backpressure);
+        q.try_offer(StreamEnvelope::new(7)).unwrap();
+        q.try_offer(StreamEnvelope::new(8)).unwrap();
+        assert!(matches!(
+            q.try_offer(StreamEnvelope::new(9)),
+            Err(QueueOfferError::Full(_))
+        ));
+        q.complete();
+
+        let sim = sim::SimRuntime::new();
+        let (first, second) = sim.block_on(async move {
+            let a = prod.produce(4).await.unwrap();
+            let b = prod.produce(4).await.unwrap();
+            (a, b)
+        });
+        match first {
+            ProduceOutput::Items(items) => {
+                assert_eq!(items.iter().map(|e| e.payload).collect::<Vec<_>>(), [7, 8]);
+            }
+            other => panic!("expected items, got {other:?}"),
+        }
+        assert!(matches!(second, ProduceOutput::Complete));
+    }
+
+    #[cfg(feature = "serde-json")]
+    #[test]
+    fn json_codec_works_without_std_feature() {
+        use alloc::string::String;
+
+        #[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+        struct Sample {
+            id: u64,
+            name: String,
+        }
+        let codec = JsonCodec::with_max_bytes(64);
+        let mut buf = alloc::vec![0xAAu8];
+        let val = Sample {
+            id: 42,
+            name: String::from("baremetal"),
+        };
+        codec.encode(&val, &mut buf).unwrap();
+        assert_eq!(buf[0], 0xAA);
+        let decoded: Sample = codec.decode(&buf[1..]).unwrap();
+        assert_eq!(decoded, val);
+
+        // Over-limit encode leaves output buffer untouched.
+        let tiny = JsonCodec::with_max_bytes(4);
+        let len_before = buf.len();
+        assert!(tiny.encode(&val, &mut buf).is_err());
+        assert_eq!(buf.len(), len_before);
+    }
+}

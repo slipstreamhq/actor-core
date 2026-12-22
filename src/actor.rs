@@ -291,7 +291,6 @@ impl ShardServices {
     }
 }
 
-#[cfg(feature = "std")]
 struct SharedSelfOps<M> {
     to_any: fn(&crate::mailbox::SharedMailboxTx<M>) -> Arc<dyn Any + Send + Sync>,
     to_send_signal: fn(&crate::mailbox::SharedMailboxTx<M>) -> SendSignalSender,
@@ -306,7 +305,6 @@ struct CustomSelfBacking<M> {
 
 enum SelfMailboxBacking<M> {
     Local(LocalRef<M>),
-    #[cfg(feature = "std")]
     Shared {
         tx: crate::mailbox::SharedMailboxTx<M>,
         ops: SharedSelfOps<M>,
@@ -317,9 +315,7 @@ enum SelfMailboxBacking<M> {
 struct ActorContextCold<M> {
     signal_tx: OnceCell<SignalSender>,
     self_msg_tx: OnceCell<Rc<dyn SelfMsgSender<M>>>,
-    #[cfg(feature = "std")]
     send_signal_tx: OnceCell<SendSignalSender>,
-    #[cfg(feature = "std")]
     self_any_ref: OnceCell<Arc<dyn Any + Send + Sync>>,
     timers: OnceCell<Rc<RefCell<TimerRegistry>>>,
     children: OnceCell<Rc<RefCell<ChildRegistry>>>,
@@ -336,9 +332,7 @@ impl<M> ActorContextCold<M> {
         Self {
             signal_tx: signal_tx_cell,
             self_msg_tx: OnceCell::new(),
-            #[cfg(feature = "std")]
             send_signal_tx: OnceCell::new(),
-            #[cfg(feature = "std")]
             self_any_ref: OnceCell::new(),
             timers: OnceCell::new(),
             children: OnceCell::new(),
@@ -423,44 +417,28 @@ impl<A: Actor> ActorContext<A> {
     ) -> Self {
         let (backing, init_signal_tx) = if let Some(local_ref) = self_local {
             (SelfMailboxBacking::Local(local_ref), signal_tx)
-        } else {
-            #[cfg(feature = "std")]
-            if let Some((tx, to_any, to_send_signal)) = rx.self_shared_tx_erased() {
-                (
-                    SelfMailboxBacking::Shared {
-                        tx,
-                        ops: SharedSelfOps {
-                            to_any,
-                            to_send_signal,
-                        },
+        } else if let Some((tx, to_any, to_send_signal)) = rx.self_shared_tx_erased() {
+            (
+                SelfMailboxBacking::Shared {
+                    tx,
+                    ops: SharedSelfOps {
+                        to_any,
+                        to_send_signal,
                     },
-                    signal_tx,
-                )
-            } else {
-                let sig = Some(signal_tx.unwrap_or_else(|| Rc::new(|_| {})));
-                (
-                    SelfMailboxBacking::Custom(Box::new(CustomSelfBacking {
-                        self_local: None,
-                        self_any_ref: rx.self_any_ref(),
-                        send_signal_tx: rx.send_signal_sender(),
-                        self_msg_tx: rx.self_sender(),
-                    })),
-                    sig,
-                )
-            }
-            #[cfg(not(feature = "std"))]
-            {
-                let sig = Some(signal_tx.unwrap_or_else(|| Rc::new(|_| {})));
-                (
-                    SelfMailboxBacking::Custom(Box::new(CustomSelfBacking {
-                        self_local: None,
-                        self_any_ref: rx.self_any_ref(),
-                        send_signal_tx: rx.send_signal_sender(),
-                        self_msg_tx: rx.self_sender(),
-                    })),
-                    sig,
-                )
-            }
+                },
+                signal_tx,
+            )
+        } else {
+            let sig = Some(signal_tx.unwrap_or_else(|| Rc::new(|_| {})));
+            (
+                SelfMailboxBacking::Custom(Box::new(CustomSelfBacking {
+                    self_local: None,
+                    self_any_ref: rx.self_any_ref(),
+                    send_signal_tx: rx.send_signal_sender(),
+                    self_msg_tx: rx.self_sender(),
+                })),
+                sig,
+            )
         };
 
         let cold = if init_signal_tx.is_some() || passivate_hook.is_some() {
@@ -706,7 +684,6 @@ impl<A: Actor> ActorContext<A> {
     pub fn self_local_ref(&self) -> Option<&LocalRef<A::Msg>> {
         match &self.backing {
             SelfMailboxBacking::Local(r) => Some(r),
-            #[cfg(feature = "std")]
             SelfMailboxBacking::Shared { .. } => None,
             SelfMailboxBacking::Custom(c) => c.self_local.as_ref(),
         }
@@ -714,13 +691,12 @@ impl<A: Actor> ActorContext<A> {
 
     /// Returns the opaque type-erased cross-core self handle if backed by a cross-shard mailbox.
     ///
-    /// Runtime layers (such as `glommio-actors`) wrap `self_shared_tx` (available with
-    /// `feature = "std"`) into their cross-shard `ActorRef<A::Msg>`.
+    /// Runtime layers (such as `glommio-actors`) wrap [`Self::self_shared_tx`] into their
+    /// cross-shard `ActorRef<A::Msg>`.
     #[inline]
     pub fn self_any_ref(&self) -> Option<&Arc<dyn Any + Send + Sync>> {
         match &self.backing {
             SelfMailboxBacking::Local(_) => None,
-            #[cfg(feature = "std")]
             SelfMailboxBacking::Shared { tx, ops } => Some(
                 self.cold_cell()
                     .self_any_ref
@@ -732,7 +708,6 @@ impl<A: Actor> ActorContext<A> {
 
     /// Returns this actor's cross-shard [`SharedMailboxTx`](crate::mailbox::SharedMailboxTx)
     /// if it is backed by a `SharedMailbox`.
-    #[cfg(feature = "std")]
     #[inline]
     pub fn self_shared_tx(&self) -> Option<crate::mailbox::SharedMailboxTx<A::Msg>>
     where
@@ -757,7 +732,6 @@ impl<A: Actor> ActorContext<A> {
                 .cold_cell()
                 .self_msg_tx
                 .get_or_init(|| Rc::new(r.clone())),
-            #[cfg(feature = "std")]
             SelfMailboxBacking::Shared { tx, .. } => self
                 .cold_cell()
                 .self_msg_tx
@@ -780,7 +754,6 @@ impl<A: Actor> ActorContext<A> {
                     let _ = r.send_system(sig);
                 })
             }
-            #[cfg(feature = "std")]
             SelfMailboxBacking::Shared { tx, .. } => {
                 let tx = tx.clone();
                 Rc::new(move |sig| {
@@ -798,7 +771,6 @@ impl<A: Actor> ActorContext<A> {
     pub fn send_signal_sender(&self) -> Option<&SendSignalSender> {
         match &self.backing {
             SelfMailboxBacking::Local(_) => None,
-            #[cfg(feature = "std")]
             SelfMailboxBacking::Shared { tx, ops } => Some(
                 self.cold_cell()
                     .send_signal_tx
