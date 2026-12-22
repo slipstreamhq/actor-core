@@ -134,7 +134,6 @@ impl<M> LocalRef<M> {
 
     /// Queries this actor's live [`ActorSysStatus`] (`sys:get_status` analogue) over its priority
     /// control lane, succeeding even when the user mailbox is full.
-    #[cfg(feature = "std")]
     pub async fn sys_status(&self) -> Result<ActorSysStatus, AskError> {
         let (reply, rx) = ReplyTo::channel();
         if !self.tx.request_sys_status(reply) {

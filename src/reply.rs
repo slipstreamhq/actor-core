@@ -220,13 +220,30 @@ pub trait ReplySink<R>: Send {
     fn close(self: Box<Self>) {}
 }
 
-#[cfg(feature = "std")]
 mod shared {
     use super::*;
-    #[cfg(loom)]
+    #[cfg(all(feature = "std", loom))]
     use loom::sync::{Arc, Mutex};
-    #[cfg(not(loom))]
+    #[cfg(all(feature = "std", not(loom)))]
     use std::sync::{Arc, Mutex};
+    #[cfg(feature = "std")]
+    use spin as _;
+    #[cfg(not(feature = "std"))]
+    use alloc::sync::Arc;
+    #[cfg(not(feature = "std"))]
+    use spin::Mutex;
+
+    #[cfg(feature = "std")]
+    #[inline]
+    fn lock_state<R>(m: &Mutex<SharedOneshotState<R>>) -> impl core::ops::DerefMut<Target = SharedOneshotState<R>> + '_ {
+        m.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg(not(feature = "std"))]
+    #[inline]
+    fn lock_state<R>(m: &Mutex<SharedOneshotState<R>>) -> impl core::ops::DerefMut<Target = SharedOneshotState<R>> + '_ {
+        m.lock()
+    }
 
     enum SharedOneshotState<R> {
         Empty { waker: Option<Waker> },
@@ -252,14 +269,14 @@ mod shared {
 
         #[inline]
         pub(super) fn is_closed(&self) -> bool {
-            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = lock_state(&self.state);
             matches!(*guard, SharedOneshotState::Closed)
         }
 
         #[inline]
         pub(super) fn send(self, value: R) -> Result<(), R> {
             let outcome = {
-                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut guard = lock_state(&self.state);
                 match &mut *guard {
                     SharedOneshotState::Empty { waker } => {
                         let w = waker.take();
@@ -282,7 +299,7 @@ mod shared {
         #[inline]
         pub(super) fn close(self) {
             let waker = {
-                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut guard = lock_state(&self.state);
                 match &mut *guard {
                     SharedOneshotState::Empty { waker } => {
                         let w = waker.take();
@@ -321,7 +338,7 @@ mod shared {
                 return Poll::Ready(Err(AskError::Closed));
             };
             let res = {
-                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut guard = lock_state(state);
                 match &mut *guard {
                     SharedOneshotState::Empty { waker } => {
                         if waker.as_ref().is_none_or(|w| !w.will_wake(cx.waker())) {
@@ -351,7 +368,7 @@ mod shared {
                 return;
             };
             let dropped_value = {
-                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut guard = lock_state(&state);
                 match core::mem::replace(&mut *guard, SharedOneshotState::Closed) {
                     SharedOneshotState::Sent(val) => Some(val),
                     SharedOneshotState::Empty { .. } | SharedOneshotState::Closed => None,
@@ -362,11 +379,9 @@ mod shared {
     }
 }
 
-#[cfg(feature = "std")]
 pub use shared::ReplyFuture;
 
 enum ReplyToInner<R> {
-    #[cfg(feature = "std")]
     Shared(shared::SharedOneshotTx<R>),
     /// Thin-pointer wrapper around the cold custom/remote sink so `ReplyTo<R>`
     /// stays 16 bytes (down from 24) on every in-process protocol message.
@@ -400,8 +415,7 @@ impl<R> ReplyTo<R> {
     }
 
     /// Creates a cross-core `(ReplyTo<R>, ReplyFuture<R>)` pair backed by a single-allocation
-    /// shared oneshot compatible with Glommio's `ForeignWake`.
-    #[cfg(feature = "std")]
+    /// shared oneshot compatible with Glommio's `ForeignWake` (and `spin::Mutex` under `#![no_std]`).
     #[inline]
     pub fn channel() -> (Self, ReplyFuture<R>) {
         let (tx, rx) = shared::SharedOneshotTx::channel();
@@ -418,7 +432,6 @@ impl<R> ReplyTo<R> {
     pub fn is_closed(&self) -> bool {
         match &self.inner {
             None => true,
-            #[cfg(feature = "std")]
             Some(ReplyToInner::Shared(tx)) => tx.is_closed(),
             Some(ReplyToInner::Custom(sink)) => sink.is_closed(),
         }
@@ -431,7 +444,6 @@ impl<R> ReplyTo<R> {
     pub fn send(mut self, value: R) -> Result<(), R> {
         match self.inner.take() {
             None => Err(value),
-            #[cfg(feature = "std")]
             Some(ReplyToInner::Shared(tx)) => tx.send(value),
             Some(ReplyToInner::Custom(sink)) => (*sink).send(value),
         }
@@ -443,14 +455,12 @@ impl<R> Drop for ReplyTo<R> {
     fn drop(&mut self) {
         match self.inner.take() {
             None => {}
-            #[cfg(feature = "std")]
             Some(ReplyToInner::Shared(tx)) => tx.close(),
             Some(ReplyToInner::Custom(sink)) => (*sink).close(),
         }
     }
 }
 
-#[cfg(feature = "std")]
 impl<R> ReplyChannel for ReplyTo<R> {
     type Output = R;
     type Future = ReplyFuture<R>;
@@ -458,5 +468,39 @@ impl<R> ReplyChannel for ReplyTo<R> {
     #[inline]
     fn channel() -> (Self, Self::Future) {
         Self::channel()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::{
+        future::Future,
+        pin::Pin,
+        task::{Context, Poll, Waker},
+    };
+
+    use super::*;
+
+    #[test]
+    fn reply_to_channel_works_in_both_no_std_and_std() {
+        let (tx, mut rx) = <ReplyTo<u64> as ReplyChannel>::channel();
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        assert!(matches!(Pin::new(&mut rx).poll(&mut cx), Poll::Pending));
+        assert!(!tx.is_closed());
+        assert_eq!(tx.send(42), Ok(()));
+        assert_eq!(Pin::new(&mut rx).poll(&mut cx), Poll::Ready(Ok(42)));
+
+        let (tx2, rx2) = ReplyTo::<u64>::channel();
+        drop(rx2);
+        assert!(tx2.is_closed());
+        assert_eq!(tx2.send(99), Err(99));
+
+        let (tx3, mut rx3) = ReplyTo::<u64>::channel();
+        drop(tx3);
+        assert_eq!(
+            Pin::new(&mut rx3).poll(&mut cx),
+            Poll::Ready(Err(AskError::Closed))
+        );
     }
 }

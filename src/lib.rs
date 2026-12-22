@@ -154,7 +154,7 @@ pub use crate::{
         pack_tablet_state_batches, snapshot_transfer_encoded_len, wal_entity_header_encoded_len,
         wal_event_transfer_encoded_len,
     },
-    reply::{LocalOneshotFuture, LocalReplyTo, ReplyChannel, ReplySink, ReplyTo},
+    reply::{LocalOneshotFuture, LocalReplyTo, ReplyChannel, ReplyFuture, ReplySink, ReplyTo},
     runner::{
         NoCatchBoundary, PollBoundary, RunnerHooks, run_actor, run_actor_with_guard,
         run_actor_with_handles,
@@ -232,7 +232,6 @@ pub use crate::{
         shared_mailbox_with_dead_letters, shared_priority_mailbox,
     },
     panic::StdPanicBoundary,
-    reply::ReplyFuture,
     trace::{TraceScopeGuard, enter_trace_context, with_trace_context},
 };
 
