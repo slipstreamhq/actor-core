@@ -88,6 +88,18 @@ pub struct TransportStats {
 }
 
 impl TransportStats {
+    /// Increments the total decoded inbound frame counter.
+    #[inline]
+    pub fn record_frame_received(&self) {
+        self.frames_received.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Increments the rejected inbound connection counter.
+    #[inline]
+    pub fn record_rejected_inbound(&self) {
+        self.rejected_inbound.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub(crate) fn snapshot(
         &self,
         quarantined_peers: usize,
@@ -2810,6 +2822,18 @@ impl<R: GatedActorRuntime, D: ClusterDriver<R>> SessionDispatchCtx<R, D> {
             decode_ctx,
             inbound_watches,
         }
+    }
+
+    /// Borrows this session's dual-lane outbound queue.
+    #[inline]
+    pub fn lane(&self) -> &OutboundLane {
+        &self.lane
+    }
+
+    /// Returns the negotiated maximum frame body size for this session.
+    #[inline]
+    pub const fn effective_max_frame(&self) -> usize {
+        self.effective_max_frame
     }
 
     /// Cancels all inbound death-watch handles registered on this connection (call on session exit).
