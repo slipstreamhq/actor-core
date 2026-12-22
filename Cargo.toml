@@ -23,7 +23,7 @@ macros     = ["dep:actor-core-macros"]
 postcard   = ["dep:postcard", "dep:serde"]
 serde-json = ["dep:serde", "dep:serde_json"]
 sim        = []
-std        = ["cluster-core?/std"]
+std        = ["cluster-core?/std", "trace-core/std"]
 stream     = []
 tracing    = ["dep:tracing"]
 
@@ -41,6 +41,7 @@ serde_json        = { version = "1", default-features = false, features = ["allo
 spin              = { version = "0.9", default-features = false, features = ["mutex", "rwlock", "spin_mutex"] }
 swim-core         = { package = "swim-gossip", git = "https://github.com/slipstreamhq/swim-core.git", rev = "a4f8e38" }
 tablet-topology   = { git = "https://github.com/slipstreamhq/tablet-topology.git", rev = "26ac748" }
+trace-core        = { git = "https://github.com/slipstreamhq/trace-core.git", rev = "6c02a55", default-features = false }
 tracing           = { version = "0.1", default-features = false, optional = true }
 
 [dev-dependencies]
