@@ -38,22 +38,7 @@ pub type LWWMap<K, V> = crdt_core::LWWMap<K, V, NodeId>;
 /// Polymorphic byte-payload CRDT value used for wire replication via `WireFrame::CrdtSync`.
 pub type CrdtData = crdt_core::CrdtData<NodeId>;
 
-impl crdt_core::ReplicaIdCodec for NodeId {
-    #[inline]
-    fn encode_replica_id(&self, out: &mut Vec<u8>) -> Result<(), crdt_core::CrdtCodecError> {
-        self.as_u32().encode_replica_id(out)
-    }
-
-    #[inline]
-    fn encode_unset_replica_id(out: &mut Vec<u8>) -> Result<(), crdt_core::CrdtCodecError> {
-        u32::encode_unset_replica_id(out)
-    }
-
-    #[inline]
-    fn decode_replica_id(bytes: &[u8], pos: &mut usize) -> Result<Self, crdt_core::CrdtCodecError> {
-        u32::decode_replica_id(bytes, pos).map(NodeId)
-    }
-}
+use crdt_core::ReplicaIdCodec as _;
 
 #[inline]
 const fn map_codec_error(err: crdt_core::CrdtCodecError) -> WireError {
@@ -75,7 +60,13 @@ const fn map_codec_error(err: crdt_core::CrdtCodecError) -> WireError {
 
 /// Encodes `data` into a compact, bounds-checked binary payload suitable for `WireFrame::CrdtSync`.
 pub fn encode_crdt_data(data: &CrdtData, out: &mut Vec<u8>) -> Result<(), WireError> {
-    crdt_core::encode_crdt_data(data, out).map_err(map_codec_error)
+    crdt_core::encode_crdt_data_with(
+        data,
+        out,
+        |node, buf| node.as_u32().encode_replica_id(buf),
+        u32::encode_unset_replica_id,
+    )
+    .map_err(map_codec_error)
 }
 
 /// Validates a raw CRDT wire discriminant byte into its [`CrdtKind`].
@@ -90,5 +81,8 @@ pub(crate) const fn validate_crdt_kind_tag(tag: u8) -> Result<CrdtKind, WireErro
 
 /// Decodes and strictly validates a binary [`CrdtData`] payload produced by [`encode_crdt_data`].
 pub fn decode_crdt_data(bytes: &[u8]) -> Result<CrdtData, WireError> {
-    crdt_core::decode_crdt_data(bytes).map_err(map_codec_error)
+    crdt_core::decode_crdt_data_with(bytes, |buf, pos| {
+        u32::decode_replica_id(buf, pos).map(NodeId)
+    })
+    .map_err(map_codec_error)
 }

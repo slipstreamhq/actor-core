@@ -1406,6 +1406,18 @@ impl<R: GatedActorRuntime, D: ClusterDriver<R>> NodeTransportContext<R, D> {
         self.stats.rejected_inbound.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Evaluates fail-closed Ops [`cluster_core::ClusterPolicy`] and [`cluster_core::PolicyHook`]
+    /// admission rules for an accepted inbound socket `peer_addr` BEFORE reading wire bytes.
+    ///
+    /// Increments `rejected_inbound` whenever admission is denied.
+    pub fn admit_inbound_addr(&self, peer_addr: SocketAddr) -> Result<(), ClusterError> {
+        if let Err(err) = self.config.admit_source_addr(peer_addr) {
+            self.record_rejected_inbound();
+            return Err(err);
+        }
+        Ok(())
+    }
+
     pub(crate) fn is_quarantined(&self, peer: NodeId, epoch: NodeEpoch) -> bool {
         self.membership.lock().is_quarantined(peer, epoch)
     }
@@ -1425,6 +1437,10 @@ impl<R: GatedActorRuntime, D: ClusterDriver<R>> NodeTransportContext<R, D> {
 
     pub(crate) fn upsert_peer(self: &Arc<Self>, peer: NodeId, addr: SocketAddr) {
         if peer == self.config.node_id {
+            return;
+        }
+        if self.config.admit_source_addr(addr).is_err() {
+            self.record_rejected_inbound();
             return;
         }
         self.peers.insert(peer, addr);
@@ -2058,6 +2074,26 @@ async fn run_outbound_link<R: GatedActorRuntime, D: ClusterDriver<R>>(
             }
             continue;
         };
+
+        if ctx.config.admit_source_addr(addr).is_err() {
+            match sleep_backoff(
+                backoff,
+                &state,
+                seen_epoch,
+                &ctx.shutdown,
+                &link_stop,
+                &runtime,
+            )
+            .await
+            {
+                BackoffResult::Stopped => break,
+                BackoffResult::ResetAndRetry => backoff = ctx.config.initial_reconnect_backoff,
+                BackoffResult::Elapsed => {
+                    backoff = (backoff * 2).min(ctx.config.max_reconnect_backoff);
+                }
+            }
+            continue;
+        }
 
         let dial_res = ctx
             .driver

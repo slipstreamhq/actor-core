@@ -1,58 +1,12 @@
 //! Compact actor, shard, node, and incarnation identifiers.
+//!
+//! [`NodeId`] and [`ShardId`] are re-exported directly from [`tablet_topology`]
+//! so `actor-core`, `cluster-core`, and actor-free partitioned services share
+//! identical strongly-typed node and shard identifiers with zero translation.
 
 use core::fmt;
 
-/// Identifier of a cluster node.
-///
-/// Local single-node systems use [`NodeId::LOCAL`]. Horizon 2 cluster
-/// transports assign distinct non-zero node IDs to remote peers without
-/// changing [`ActorId`] layout.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct NodeId(pub u32);
-
-impl NodeId {
-    /// The local node identifier (`0`).
-    pub const LOCAL: Self = Self(0);
-
-    /// Returns the raw numeric node identifier.
-    #[inline]
-    pub const fn as_u32(self) -> u32 {
-        self.0
-    }
-}
-
-impl fmt::Display for NodeId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "node-{}", self.0)
-    }
-}
-
-/// Identifier of an execution shard (typically one Glommio `LocalExecutor` core).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ShardId(pub u16);
-
-impl ShardId {
-    /// The default single-shard identifier (`0`).
-    pub const LOCAL: Self = Self(0);
-
-    /// Returns the shard index as a `usize` for indexing shard tables.
-    #[inline]
-    pub const fn as_usize(self) -> usize {
-        self.0 as usize
-    }
-
-    /// Returns the raw numeric shard identifier.
-    #[inline]
-    pub const fn as_u16(self) -> u16 {
-        self.0
-    }
-}
-
-impl fmt::Display for ShardId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "shard-{}", self.0)
-    }
-}
+pub use tablet_topology::{NodeId, ShardId};
 
 /// Shard-local monotonic actor identifier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

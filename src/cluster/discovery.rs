@@ -68,11 +68,7 @@ impl SeedDiscovery for StaticSeedDiscovery {
 /// When `advertise` specifies port `0`, inherits the actual bound port from `bound`.
 #[inline]
 pub fn resolve_advertise_addr(advertise: Option<SocketAddr>, bound: SocketAddr) -> SocketAddr {
-    match advertise {
-        Some(adv) if adv.port() == 0 => SocketAddr::new(adv.ip(), bound.port()),
-        Some(adv) => adv,
-        None => bound,
-    }
+    cluster_core::resolve_advertise_addr(advertise, bound)
 }
 
 #[derive(Default)]

@@ -46,31 +46,9 @@ use crate::{
     sync_loom::{Arc, AtomicU64, Mutex, Ordering, RwLock},
 };
 
-const MAX_PENDING_PROPOSALS: usize = 4096;
+pub use cluster_core::SbrPolicy;
 
-/// Autonomous Split-Brain Resolver (SBR) and auto-rebalancing policy evaluated by the
-/// elected symmetric Raft topology leader.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum SbrPolicy {
-    /// Manual control only (default): callers invoke [`RaftTopologyProvider::quarantine_node`],
-    /// [`RaftTopologyProvider::register_node`], and [`RaftTopologyProvider::rebalance`] explicitly.
-    #[default]
-    Disabled,
-    /// Quorum-backed Split-Brain Resolver: the elected Raft majority leader autonomously
-    /// quarantines peers that remain unreachable for at least `stable_after`, and optionally
-    /// auto-registers newly discovered `Alive` SWIM peers and auto-rebalances tablets.
-    QuorumKeepMajority {
-        /// Minimum continuous duration a peer must remain unreachable before the Raft
-        /// leader commits `TopologyCommand::QuarantineNode`.
-        stable_after: Duration,
-        /// When `true`, the leader automatically executes two-phase tablet migrations
-        /// whenever [`TopologyStateMachine::plan_rebalance`] reports an imbalanced placement.
-        auto_rebalance: bool,
-        /// When `true`, the leader automatically proposes `TopologyCommand::RegisterNode`
-        /// for `Alive` SWIM peers not yet active in the Raft topology state machine.
-        auto_register_members: bool,
-    },
-}
+const MAX_PENDING_PROPOSALS: usize = 4096;
 
 /// Configuration for starting a symmetric Raft topology control plane on a cluster node.
 #[derive(Clone, Debug)]
@@ -448,6 +426,9 @@ impl<R: GatedActorRuntime, D: ClusterDriver<R>> RaftTopologyProvider<R, D> {
         config: RaftClusterConfig,
         ctx: Arc<NodeTransportContext<R, D>>,
     ) -> Result<Arc<Self>, ClusterError> {
+        let has_durable_storage = config.storage.is_some();
+        ctx.config.validate_raft_persistence(has_durable_storage)?;
+
         let (init_reply, init_rx) = ReplyTo::<
             Result<(SharedRaftSnapshot, SharedMailboxTx<RaftDriverCmd>), ClusterError>,
         >::channel();
@@ -1040,6 +1021,111 @@ impl<R: GatedActorRuntime, D: ClusterDriver<R>> TopologyProvider
                 }
             });
         });
+    }
+}
+
+/// [`TopologyProvider`] adapter backed directly by [`cluster_core::SharedTopologyHandle`].
+///
+/// Enables [`crate::cluster::ClusteredShardRegion`] and [`crate::cluster::ClusterSingleton`]
+/// to consume live topology updates produced by [`cluster_core::ClusterControlPlane`] and
+/// [`cluster_core::ControlPlaneDriver`] over any Ops-selected [`cluster_core::ControlTransport`]
+/// (UDP, 1-port TCP Mux, 1-port mTLS Mux, QUIC, or bare-metal UEFI).
+pub struct ControlPlaneTopologyProvider {
+    handle: cluster_core::SharedTopologyHandle,
+    cached: RwLock<(u64, TabletTable)>,
+}
+
+impl fmt::Debug for ControlPlaneTopologyProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (gen_id, num_tablets) = {
+            let g = self.cached.read();
+            (g.0, g.1.num_tablets())
+        };
+        f.debug_struct("ControlPlaneTopologyProvider")
+            .field("generation", &gen_id)
+            .field("num_tablets", &num_tablets)
+            .finish()
+    }
+}
+
+impl ControlPlaneTopologyProvider {
+    /// Creates a [`ControlPlaneTopologyProvider`] mirroring `handle`.
+    #[must_use]
+    pub fn new(handle: cluster_core::SharedTopologyHandle) -> Self {
+        let generation = handle.generation();
+        let table = TabletTable::from_core_table(handle.current_table());
+        Self {
+            handle,
+            cached: RwLock::new((generation, table)),
+        }
+    }
+
+    /// Returns the latest observed control-plane topology generation.
+    #[inline]
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.sync_if_newer();
+        self.cached.read().0
+    }
+
+    /// Borrows the underlying [`cluster_core::SharedTopologyHandle`].
+    #[inline]
+    #[must_use]
+    pub const fn handle(&self) -> &cluster_core::SharedTopologyHandle {
+        &self.handle
+    }
+
+    fn sync_if_newer(&self) {
+        let latest_gen = self.handle.generation();
+        if self.cached.read().0 >= latest_gen {
+            return;
+        }
+        let mut guard = self.cached.write();
+        let latest_gen = self.handle.generation();
+        if latest_gen > guard.0 {
+            let mut next = TabletTable::from_core_table(self.handle.current_table());
+            // Preserve any strictly newer monotonic NotOwner hints learned locally.
+            for (idx, &prev_owner) in guard.1.owners().iter().enumerate() {
+                let _ = next.apply_owner_update(TabletId(idx as u32), prev_owner);
+            }
+            *guard = (latest_gen, next);
+        }
+    }
+}
+
+impl TopologyProvider for ControlPlaneTopologyProvider {
+    fn current_table(&self) -> TabletTable {
+        self.sync_if_newer();
+        self.cached.read().1.clone()
+    }
+
+    fn num_tablets(&self) -> usize {
+        self.sync_if_newer();
+        self.cached.read().1.num_tablets()
+    }
+
+    fn owner(&self, tablet: TabletId) -> Option<TabletOwner> {
+        self.sync_if_newer();
+        self.cached.read().1.owner(tablet)
+    }
+
+    fn validate_ownership(
+        &self,
+        tablet: TabletId,
+        expected_epoch: RouteEpoch,
+        local_node: NodeId,
+        local_shard: Option<ShardId>,
+    ) -> Result<TabletOwner, RouteRejection> {
+        self.sync_if_newer();
+        self.cached
+            .read()
+            .1
+            .validate_ownership(tablet, expected_epoch, local_node, local_shard)
+    }
+
+    fn on_not_owner_hint(&self, tablet: TabletId, owner: TabletOwner) -> bool {
+        self.sync_if_newer();
+        self.cached.write().1.apply_owner_update(tablet, owner)
     }
 }
 
@@ -1837,28 +1923,54 @@ async fn run_raft_driver<R: GatedActorRuntime, D: ClusterDriver<R>>(
             }
         }
 
-        if node.is_leader()
-            && let SbrPolicy::QuorumKeepMajority {
-                stable_after,
-                auto_rebalance,
-                auto_register_members,
-            } = sbr_policy
-        {
-            evaluate_leader_sbr(
-                &node,
-                stable_after,
-                auto_rebalance,
-                auto_register_members,
-                now,
-                &last_raft_contact,
-                &mut sbr_unreachable_since,
-                &sbr_quarantine_inflight,
-                &sbr_register_inflight,
-                &sbr_rebalance_inflight,
-                &driver_tx,
-                &ctx,
-                &runtime,
-            );
+        if node.is_leader() {
+            match sbr_policy {
+                SbrPolicy::Disabled => {}
+                SbrPolicy::QuorumKeepMajority {
+                    stable_after,
+                    auto_rebalance,
+                    auto_register_members,
+                } => {
+                    evaluate_leader_sbr(
+                        &node,
+                        stable_after,
+                        auto_rebalance,
+                        auto_register_members,
+                        None,
+                        now,
+                        &last_raft_contact,
+                        &mut sbr_unreachable_since,
+                        &sbr_quarantine_inflight,
+                        &sbr_register_inflight,
+                        &sbr_rebalance_inflight,
+                        &driver_tx,
+                        &ctx,
+                        &runtime,
+                    );
+                }
+                SbrPolicy::StaticQuorum {
+                    min_quorum,
+                    stable_after,
+                    auto_rebalance,
+                } => {
+                    evaluate_leader_sbr(
+                        &node,
+                        stable_after,
+                        auto_rebalance,
+                        true,
+                        Some(min_quorum),
+                        now,
+                        &last_raft_contact,
+                        &mut sbr_unreachable_since,
+                        &sbr_quarantine_inflight,
+                        &sbr_register_inflight,
+                        &sbr_rebalance_inflight,
+                        &driver_tx,
+                        &ctx,
+                        &runtime,
+                    );
+                }
+            }
         }
     }
 
@@ -1875,6 +1987,7 @@ fn evaluate_leader_sbr<R: GatedActorRuntime, D: ClusterDriver<R>>(
     stable_after: Duration,
     auto_rebalance: bool,
     auto_register_members: bool,
+    min_static_quorum: Option<usize>,
     now: Instant,
     last_raft_contact: &BTreeMap<NodeId, Instant>,
     sbr_unreachable_since: &mut BTreeMap<NodeId, Instant>,
@@ -1924,6 +2037,17 @@ fn evaluate_leader_sbr<R: GatedActorRuntime, D: ClusterDriver<R>>(
         }
     }
 
+    let static_quorum_ok = match min_static_quorum {
+        None => true,
+        Some(min_q) => {
+            let alive_peers = members
+                .iter()
+                .filter(|m| m.node_id != ctx.config.node_id && m.status == MemberStatus::Alive)
+                .count();
+            alive_peers.saturating_add(1) >= min_q
+        }
+    };
+
     let raft_stale_window = node
         .config()
         .heartbeat_interval
@@ -1959,7 +2083,7 @@ fn evaluate_leader_sbr<R: GatedActorRuntime, D: ClusterDriver<R>>(
 
         if down_candidate {
             let since = *sbr_unreachable_since.entry(peer_id).or_insert(now);
-            if now.saturating_duration_since(since) >= stable_after {
+            if static_quorum_ok && now.saturating_duration_since(since) >= stable_after {
                 let target_epoch = swim_rec.map(|r| r.node_epoch).unwrap_or_else(|| {
                     NodeEpoch(prev_q_epoch.map_or(1, |e| e.as_u64().saturating_add(1)))
                 });

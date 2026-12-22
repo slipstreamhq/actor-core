@@ -3,6 +3,11 @@
 use alloc::{collections::BTreeMap, string::String, vec::Vec};
 use core::{fmt, net::SocketAddr, time::Duration};
 
+use cluster_core::{
+    ClusterPolicy, ClusterProfile, DiscoveryError, EndpointRole, PeerCapabilities, PeerDescriptor,
+    PolicyViolation, SharedPolicyHook, TransportCapabilities,
+};
+
 use crate::{
     cluster::discovery::{DEFAULT_SEED_DISCOVERY_INTERVAL, SeedDiscovery, SharedSeedDiscovery},
     id::NodeId,
@@ -233,6 +238,8 @@ pub enum ClusterError {
     Closed,
     /// Invalid cluster or tablet configuration.
     InvalidConfig(String),
+    /// Fail-closed Ops [`ClusterPolicy`] or [`cluster_core::PolicyHook`] rejection.
+    Policy(PolicyViolation),
 }
 
 impl fmt::Display for ClusterError {
@@ -242,6 +249,7 @@ impl fmt::Display for ClusterError {
             Self::Runtime(msg) => write!(f, "cluster runtime error: {msg}"),
             Self::Closed => f.write_str("cluster shard executor closed"),
             Self::InvalidConfig(msg) => write!(f, "invalid cluster config: {msg}"),
+            Self::Policy(v) => write!(f, "cluster policy violation: {v}"),
         }
     }
 }
@@ -250,8 +258,21 @@ impl core::error::Error for ClusterError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Io(err) => Some(err),
+            Self::Policy(v) => Some(v),
             Self::Runtime(_) | Self::Closed | Self::InvalidConfig(_) => None,
         }
+    }
+}
+
+impl From<PolicyViolation> for ClusterError {
+    fn from(violation: PolicyViolation) -> Self {
+        Self::Policy(violation)
+    }
+}
+
+impl From<DiscoveryError> for ClusterError {
+    fn from(err: DiscoveryError) -> Self {
+        Self::InvalidConfig(alloc::format!("seed discovery error: {err}"))
     }
 }
 
@@ -353,6 +374,15 @@ pub struct ClusterCoreConfig {
     pub tcp_nodelay: bool,
     /// Maximum number of transparent stale-route (`NotOwner`) redirect attempts per send.
     pub max_route_retries: u8,
+    /// Optional declarative fail-closed Ops [`ClusterPolicy`] (transport encryption,
+    /// mTLS, single-port mux, CIDR allowlist, IP family, durable WAL, placement).
+    pub policy: Option<ClusterPolicy>,
+    /// Optional custom Ops [`cluster_core::PolicyHook`] evaluated alongside [`Self::policy`].
+    pub policy_hook: Option<SharedPolicyHook>,
+    /// Optional availability zone / rack / failure-domain identifier advertised to peers.
+    pub zone: Option<String>,
+    /// Optional custom Ops metadata `(key, value)` labels advertised to peers.
+    pub labels: Vec<(String, String)>,
 }
 
 impl ClusterCoreConfig {
@@ -394,6 +424,10 @@ impl ClusterCoreConfig {
             ),
             tcp_nodelay: true,
             max_route_retries: 20,
+            policy: None,
+            policy_hook: None,
+            zone: None,
+            labels: Vec::new(),
         }
     }
 
@@ -544,5 +578,125 @@ impl ClusterCoreConfig {
     pub const fn with_max_route_retries(mut self, retries: u8) -> Self {
         self.max_route_retries = retries;
         self
+    }
+
+    /// Configures a named Ops [`ClusterProfile`] preset evaluated fail-closed at boot
+    /// and during peer admission.
+    #[must_use]
+    pub fn with_profile(mut self, profile: ClusterProfile) -> Self {
+        self.policy = Some(ClusterPolicy::from_profile(profile));
+        self
+    }
+
+    /// Configures an explicit declarative [`ClusterPolicy`] evaluated fail-closed.
+    #[must_use]
+    pub fn with_policy(mut self, policy: ClusterPolicy) -> Self {
+        self.policy = Some(policy);
+        self
+    }
+
+    /// Attaches a custom Ops [`cluster_core::PolicyHook`] evaluated alongside [`Self::policy`].
+    #[must_use]
+    pub fn with_policy_hook(mut self, hook: SharedPolicyHook) -> Self {
+        self.policy_hook = Some(hook);
+        self
+    }
+
+    /// Sets the node's availability zone / failure-domain identifier.
+    #[must_use]
+    pub fn with_zone(mut self, zone: impl Into<String>) -> Self {
+        let z = zone.into();
+        if !z.is_empty() {
+            self.zone = Some(z);
+        }
+        self
+    }
+
+    /// Attaches a custom Ops metadata label `(key, value)` advertised to peers.
+    #[must_use]
+    pub fn with_label(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        let k = key.into();
+        let v = value.into();
+        if !k.is_empty() {
+            if let Some((_, existing)) = self.labels.iter_mut().find(|(ek, _)| *ek == k) {
+                *existing = v;
+            } else {
+                self.labels.push((k, v));
+            }
+        }
+        self
+    }
+
+    /// Validates `caps` fail-closed against [`Self::policy`] and [`Self::policy_hook`].
+    ///
+    /// Also enforces `security.require_crc32c` against [`Self::enable_crc32c`] and
+    /// `transport.ip_family` against [`Self::listen_addr`].
+    pub fn validate_transport(&self, caps: &TransportCapabilities) -> Result<(), ClusterError> {
+        let hook = self.policy_hook.as_deref();
+        if let Some(ref policy) = self.policy {
+            policy.validate_transport(caps, hook)?;
+            if policy.security.require_crc32c && !self.enable_crc32c {
+                return Err(ClusterError::InvalidConfig(String::from(
+                    "cluster policy requires CRC32C wire trailers (enable_crc32c = true)",
+                )));
+            }
+            if !policy.transport.ip_family.allows(self.listen_addr.ip()) {
+                return Err(ClusterError::Policy(PolicyViolation::PeerAddressRejected {
+                    addr: self.listen_addr,
+                }));
+            }
+        } else if let Some(h) = hook
+            && let Err(reason) = h.validate_transport(caps)
+        {
+            return Err(ClusterError::Policy(PolicyViolation::CustomHookRejected {
+                reason,
+            }));
+        }
+        Ok(())
+    }
+
+    /// Validates Raft WAL durability fail-closed against [`Self::policy`].
+    pub fn validate_raft_persistence(&self, is_durable: bool) -> Result<(), ClusterError> {
+        if let Some(ref policy) = self.policy {
+            policy.validate_raft_persistence(is_durable)?;
+        }
+        Ok(())
+    }
+
+    /// Evaluates whether inbound or outbound peer traffic with `addr` satisfies
+    /// IP family, CIDR allowlist, and [`Self::policy_hook`] rules.
+    pub fn admit_source_addr(&self, addr: SocketAddr) -> Result<(), ClusterError> {
+        let hook = self.policy_hook.as_deref();
+        if let Some(ref policy) = self.policy {
+            policy.admit_source_addr(addr, hook)?;
+        } else if let Some(h) = hook
+            && let Err(reason) = h.admit_source_addr(addr)
+        {
+            return Err(ClusterError::Policy(PolicyViolation::CustomHookRejected {
+                reason,
+            }));
+        }
+        Ok(())
+    }
+
+    /// Builds a canonical [`PeerDescriptor`] advertising this node's shards, zone,
+    /// labels, actor session endpoint, and transport capabilities.
+    #[must_use]
+    pub fn build_peer_descriptor(
+        &self,
+        num_shards: u16,
+        caps: PeerCapabilities,
+    ) -> PeerDescriptor {
+        let port = self.advertise_addr.unwrap_or(self.listen_addr).port();
+        let mut desc = PeerDescriptor::new(num_shards)
+            .with_endpoint(EndpointRole::ActorSession, port)
+            .with_capabilities(caps);
+        if let Some(ref z) = self.zone {
+            desc = desc.with_zone(z.clone());
+        }
+        for (k, v) in &self.labels {
+            desc = desc.with_label(k.clone(), v.clone());
+        }
+        desc
     }
 }

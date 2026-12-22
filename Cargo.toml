@@ -10,7 +10,7 @@ name         = "actor-core"
 readme       = "README.md"
 repository   = "https://github.com/slipstreamhq/actor-core"
 rust-version = "1.92"
-version      = "0.3.0"
+version      = "0.4.0"
 
 [workspace]
 members = [".", "actor-core-macros"]
@@ -18,28 +18,29 @@ exclude = ["verification"]
 
 [features]
 default    = []
-cluster    = []
+cluster    = ["dep:cluster-core"]
 macros     = ["dep:actor-core-macros"]
 postcard   = ["dep:postcard", "dep:serde"]
 serde-json = ["dep:serde", "dep:serde_json"]
 sim        = []
-std        = []
+std        = ["cluster-core?/std"]
 stream     = []
 tracing    = ["dep:tracing"]
 
 [dependencies]
 actor-core-macros = { version = "0.2.0", path = "actor-core-macros", optional = true }
-crdt-core         = "0.1.0"
+cluster-core      = { git = "https://github.com/slipstreamhq/cluster-core.git", rev = "c13511d", default-features = false, optional = true }
+crdt-core         = { git = "https://github.com/slipstreamhq/crdt-core.git", rev = "da27f24" }
 credit-flow       = "0.1.0"
-journal-core      = "0.1.1"
+journal-core      = { git = "https://github.com/slipstreamhq/journal-core.git", rev = "1a9ab33" }
 postcard          = { version = "1", default-features = false, features = ["alloc"], optional = true }
-raft-core         = { package = "raft-fsm", version = "0.1.0" }
+raft-core         = { package = "raft-fsm", git = "https://github.com/slipstreamhq/raft-core.git", rev = "709e90b" }
 reliable-delivery = "0.1.0"
 serde             = { version = "1", default-features = false, features = ["alloc", "derive"], optional = true }
 serde_json        = { version = "1", default-features = false, features = ["alloc"], optional = true }
 spin              = { version = "0.9", default-features = false, features = ["mutex", "rwlock", "spin_mutex"] }
-swim-core         = { package = "swim-gossip", version = "0.1.0" }
-tablet-topology   = "0.1.0"
+swim-core         = { package = "swim-gossip", git = "https://github.com/slipstreamhq/swim-core.git", rev = "a4f8e38" }
+tablet-topology   = { git = "https://github.com/slipstreamhq/tablet-topology.git", rev = "26ac748" }
 tracing           = { version = "0.1", default-features = false, optional = true }
 
 [dev-dependencies]

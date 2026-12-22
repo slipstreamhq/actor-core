@@ -2,8 +2,9 @@
 //!
 //! Unifies SWIM gossip & failure detection, symmetric Raft topology & autonomous SBR,
 //! virtual-tablet sharding, Raft-fenced Cluster Singletons, AP Delta-State CRDTs,
-//! direct remote actors/watch/link, cluster `Receptionist` / `ClusterGroupRouter`, and
-//! cluster `EventBus` across Linux `io_uring` Glommio, Tokio, and bare-metal UEFI runtimes.
+//! direct remote actors/watch/link, cluster `Receptionist` / `ClusterGroupRouter`,
+//! cluster `EventBus`, and composable [`cluster_core`] Ops policies and multi-transport
+//! control-plane seams across Linux `io_uring` Glommio, Tokio, and bare-metal UEFI runtimes.
 
 pub mod config;
 pub mod crdt;
@@ -16,6 +17,18 @@ pub mod node;
 pub mod raft;
 pub mod singleton;
 pub mod transport;
+
+pub use cluster_core;
+pub use cluster_core::{
+    AdminPolicy, ClusterBootConfig, ClusterControlPlane, ClusterPolicy, ClusterProfile,
+    ControlAction, ControlChannel, ControlEnvelope, ControlPlaneDriver, ControlTransport,
+    DataForwardTransport, EndpointRole, HandoffArtifact, HandoffPolicy, HandoffSource,
+    HandoffStrategy, InboundControl, IpCidr, IpFamilyPolicy, MuxDecodeError, MuxFrame,
+    MuxFrameDecoder, MuxOutboundQueue, PeerCapabilities, PeerDescriptor, PlacementPolicy,
+    PolicyHook, PolicyViolation, SbrPolicy, SecurityPolicy, SharedPolicyHook, SharedTopologyHandle,
+    TabletLifecycleAction, TopologyMode, TopologyPolicy, TopologyRaftSm, TransportCapabilities,
+    TransportError, TransportPolicy,
+};
 
 pub use self::{
     config::{
@@ -42,8 +55,8 @@ pub use self::{
         TabletImportFuture, TabletStateTransfer,
     },
     raft::{
-        BootstrapConfig, GossipRingTopologyProvider, RaftClusterConfig, RaftTopologyProvider,
-        SbrPolicy,
+        BootstrapConfig, ControlPlaneTopologyProvider, GossipRingTopologyProvider,
+        RaftClusterConfig, RaftTopologyProvider,
     },
     singleton::{
         ClusterSingleton, ClusterSingletonConfig, FixedTabletPartitioner, singleton_tablet_id,
@@ -51,9 +64,9 @@ pub use self::{
     transport::{
         InboundConnGuard, InboundHelloOutcome, InboundSessionGuard, MAX_CONCURRENT_REJECT_WRITERS,
         MAX_WRITE_BATCH_FRAMES, NodeTransportContext, OutboundLane, OutboundSessionRef,
-        REJECT_WRITE_MAX_TIMEOUT, SessionDispatchCtx, TransportStats,
-        dispatch_session_frame, make_connection_limit_ack, perform_inbound_hello_handshake,
-        push_control_frame, record_bound_listen_addr, run_connection_session, wire_max_frame_u32,
+        REJECT_WRITE_MAX_TIMEOUT, SessionDispatchCtx, TransportStats, dispatch_session_frame,
+        make_connection_limit_ack, perform_inbound_hello_handshake, push_control_frame,
+        record_bound_listen_addr, run_connection_session, wire_max_frame_u32,
     },
 };
 

@@ -224,7 +224,7 @@ pub struct RaftSnapshotData {
 #[inline]
 const fn to_core_migration(m: TabletMigration) -> tablet_topology::TabletMigration<NodeId> {
     tablet_topology::TabletMigration {
-        tablet: m.tablet.into_core(),
+        tablet: m.tablet,
         from_node: m.from_node,
         from_shard: m.from_shard.as_u16(),
         to_node: m.to_node,
@@ -237,7 +237,7 @@ const fn to_core_migration(m: TabletMigration) -> tablet_topology::TabletMigrati
 #[inline]
 const fn from_core_migration(m: tablet_topology::TabletMigration<NodeId>) -> TabletMigration {
     TabletMigration {
-        tablet: TabletId::from_core(m.tablet),
+        tablet: m.tablet,
         from_node: m.from_node,
         from_shard: ShardId(m.from_shard),
         to_node: m.to_node,
@@ -298,7 +298,7 @@ const fn to_core_topology_cmd(
             to_node,
             to_shard,
         } => Some(tablet_topology::TopologyCommand::BeginMigration {
-            tablet: tablet.into_core(),
+            tablet,
             to_node,
             to_shard: to_shard.as_u16(),
         }),
@@ -306,14 +306,14 @@ const fn to_core_topology_cmd(
             tablet,
             drain_epoch,
         } => Some(tablet_topology::TopologyCommand::CommitMigration {
-            tablet: tablet.into_core(),
+            tablet,
             drain_epoch,
         }),
         TopologyCommand::AbortMigration {
             tablet,
             drain_epoch,
         } => Some(tablet_topology::TopologyCommand::AbortMigration {
-            tablet: tablet.into_core(),
+            tablet,
             drain_epoch,
         }),
         TopologyCommand::AddVoter { .. } | TopologyCommand::RemoveVoter { .. } => None,
@@ -331,13 +331,13 @@ const fn from_core_topology_effect(eff: tablet_topology::TopologyEffect<NodeId>)
             previous_owner,
             new_owner,
         } => TopologyEffect::CommitMigration {
-            tablet: TabletId::from_core(tablet),
+            tablet,
             previous_owner: TabletOwner::from_core(previous_owner),
             new_owner: TabletOwner::from_core(new_owner),
         },
         tablet_topology::TopologyEffect::AbortMigration { tablet, owner } => {
             TopologyEffect::AbortMigration {
-                tablet: TabletId::from_core(tablet),
+                tablet,
                 owner: TabletOwner::from_core(owner),
             }
         }
@@ -388,7 +388,7 @@ impl TopologyStateMachine {
             .inner
             .draining()
             .iter()
-            .map(|(&tid, &m)| (TabletId::from_core(tid), from_core_migration(m)))
+            .map(|(&tid, &m)| (tid, from_core_migration(m)))
             .collect();
         self.nodes = self
             .inner
@@ -456,9 +456,7 @@ impl TopologyStateMachine {
     /// Returns the active Phase 1 migration for `tablet`, if currently draining.
     #[inline]
     pub fn migration(&self, tablet: TabletId) -> Option<TabletMigration> {
-        self.inner
-            .migration(tablet.into_core())
-            .map(from_core_migration)
+        self.inner.migration(tablet).map(from_core_migration)
     }
 
     /// Returns the registered cluster nodes and their active/quarantined state.
@@ -492,7 +490,7 @@ impl TopologyStateMachine {
     ) -> Result<TabletOwner, RouteRejection> {
         self.inner
             .validate_ownership(
-                tablet.into_core(),
+                tablet,
                 expected_epoch,
                 local_node,
                 local_shard.map(ShardId::as_u16),
@@ -503,9 +501,7 @@ impl TopologyStateMachine {
 
     /// Applies an advisory `NotOwner` hint monotonically when not superseded by an active drain.
     pub fn apply_owner_hint(&mut self, tablet: TabletId, owner: TabletOwner) -> bool {
-        let updated = self
-            .inner
-            .apply_owner_hint(tablet.into_core(), owner.into_core());
+        let updated = self.inner.apply_owner_hint(tablet, owner.into_core());
         if updated {
             let _ = self.table.apply_owner_update(tablet, owner);
         }
@@ -533,7 +529,7 @@ impl TopologyStateMachine {
         self.inner
             .plan_rebalance()
             .into_iter()
-            .map(|(tid, node, shard)| (TabletId::from_core(tid), node, ShardId(shard)))
+            .map(|(tid, node, shard)| (tid, node, ShardId(shard)))
             .collect()
     }
 }
@@ -1911,9 +1907,7 @@ impl GossipRingTopology {
 
     /// Applies an advisory `NotOwner` hint monotonically.
     pub fn on_not_owner_hint(&mut self, tablet: TabletId, owner: TabletOwner) -> bool {
-        let updated = self
-            .inner
-            .on_not_owner_hint(tablet.into_core(), owner.into_core());
+        let updated = self.inner.on_not_owner_hint(tablet, owner.into_core());
         if updated {
             let _ = self.table.apply_owner_update(tablet, owner);
         }

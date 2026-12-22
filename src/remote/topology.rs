@@ -8,49 +8,9 @@
 use alloc::vec::Vec;
 use core::{fmt, hash::Hash};
 
-pub use tablet_topology::RouteEpoch;
+pub use tablet_topology::{NodeEpoch, RouteEpoch, TabletId};
 
 use crate::id::{NodeId, ShardId};
-
-/// Compact virtual-tablet identifier (`0..num_tablets`) for cluster sharding.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct TabletId(pub u32);
-
-impl TabletId {
-    /// Converts a [`ShardId`] (logical shard index) into a [`TabletId`].
-    #[inline]
-    pub const fn from_shard(shard: ShardId) -> Self {
-        Self(shard.as_u16() as u32)
-    }
-
-    /// Returns the raw numeric tablet identifier.
-    #[inline]
-    pub const fn as_u32(self) -> u32 {
-        self.0
-    }
-
-    /// Returns the tablet index as a `usize` for table indexing.
-    #[inline]
-    pub const fn as_usize(self) -> usize {
-        self.0 as usize
-    }
-
-    #[inline]
-    pub(crate) const fn into_core(self) -> tablet_topology::TabletId {
-        tablet_topology::TabletId(self.0)
-    }
-
-    #[inline]
-    pub(crate) const fn from_core(id: tablet_topology::TabletId) -> Self {
-        Self(id.0)
-    }
-}
-
-impl fmt::Display for TabletId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "tablet-{}", self.0)
-    }
-}
 
 /// Stable identifier for a logical sharded entity region across cluster nodes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -107,35 +67,6 @@ impl CorrelationId {
 impl fmt::Display for CorrelationId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "corr-{}", self.0)
-    }
-}
-
-/// Boot incarnation of a cluster node, preventing a restarted node from
-/// silently reusing stale TCP sessions or in-flight correlation tables.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct NodeEpoch(pub u64);
-
-impl NodeEpoch {
-    /// Default non-zero initial boot epoch (`1`).
-    pub const INITIAL: Self = Self(1);
-
-    /// Returns the raw numeric boot epoch.
-    #[inline]
-    pub const fn as_u64(self) -> u64 {
-        self.0
-    }
-}
-
-impl Default for NodeEpoch {
-    #[inline]
-    fn default() -> Self {
-        Self::INITIAL
-    }
-}
-
-impl fmt::Display for NodeEpoch {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "node-epoch-{}", self.0)
     }
 }
 
@@ -197,7 +128,7 @@ impl RouteRejection {
                 tablet,
                 num_tablets,
             } => Self::InvalidTablet {
-                tablet: TabletId::from_core(tablet),
+                tablet,
                 num_tablets,
             },
             tablet_topology::RouteRejection::NotOwner {
@@ -226,6 +157,13 @@ pub struct TabletTable {
 }
 
 impl TabletTable {
+    /// Wraps a canonical [`tablet_topology::TabletTable<NodeId>`] into an
+    /// `actor-core` [`TabletTable`] snapshot.
+    #[inline]
+    pub fn from_core_table(inner: tablet_topology::TabletTable<NodeId>) -> Self {
+        Self::from_core(inner)
+    }
+
     #[inline]
     pub(crate) fn from_core(inner: tablet_topology::TabletTable<NodeId>) -> Self {
         let owners = inner
@@ -293,7 +231,7 @@ impl TabletTable {
     /// (matching [`crate::HashPartitioner`]).
     #[inline]
     pub fn tablet_for_key<K: Hash>(&self, key: &K) -> TabletId {
-        TabletId::from_core(self.inner.tablet_for_key(key))
+        self.inner.tablet_for_key(key)
     }
 
     /// Returns the current [`TabletOwner`] for `tablet`, if in range.
@@ -313,7 +251,7 @@ impl TabletTable {
         self.inner
             .local_tablets(node)
             .into_iter()
-            .map(|(tid, shard)| (TabletId::from_core(tid), ShardId(shard)))
+            .map(|(tid, shard)| (tid, ShardId(shard)))
             .collect()
     }
 
@@ -322,10 +260,7 @@ impl TabletTable {
     ///
     /// Returns `true` if the entry was updated.
     pub fn apply_owner_update(&mut self, tablet: TabletId, new_owner: TabletOwner) -> bool {
-        if self
-            .inner
-            .apply_owner_update(tablet.into_core(), new_owner.into_core())
-        {
+        if self.inner.apply_owner_update(tablet, new_owner.into_core()) {
             if let Some(slot) = self.owners.get_mut(tablet.as_usize()) {
                 *slot = new_owner;
             }
@@ -346,7 +281,7 @@ impl TabletTable {
     ) -> Result<TabletOwner, RouteRejection> {
         self.inner
             .validate_ownership(
-                tablet.into_core(),
+                tablet,
                 expected_epoch,
                 local_node,
                 local_shard.map(ShardId::as_u16),
