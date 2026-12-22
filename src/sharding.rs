@@ -593,7 +593,7 @@ where
 
     /// Activates `id` if absent and returns its [`LocalRef`], or reports passivating/closing.
     fn get_or_spawn_active(&self, id: &Id) -> ActiveLookup<A::Msg> {
-        let (lookup, victims) = {
+        let (lookup, victims, launch) = {
             let mut inner = self.inner.borrow_mut();
             if inner.closing {
                 return ActiveLookup::Closing;
@@ -629,16 +629,24 @@ where
                 }
             }
 
-            let (addr, victims) =
-                spawn_entity_locked(&self.inner, &mut inner, id.clone(), VecDeque::new());
+            let SpawnedEntity {
+                addr,
+                victims,
+                launch,
+            } = spawn_entity_locked(&self.inner, &mut inner, id.clone(), VecDeque::new());
             (
                 ActiveLookup::Active {
                     addr,
                     freshly_spawned: true,
                 },
                 victims,
+                launch,
             )
         };
+        // Launch AFTER releasing `self.inner.borrow_mut()` so eager-polling
+        // executors (such as Glommio / glommio-metal-runtime) can invoke the
+        // actor factory, `on_passivate`, or `on_exit` inline without panicking.
+        launch();
         for victim in victims {
             let _ = victim.passivate();
         }
@@ -662,7 +670,7 @@ where
         let mut respawn_attempted = false;
         loop {
             enum Route<M> {
-                SendActive(LocalRef<M>, bool, M, Vec<LocalRef<M>>),
+                SendActive(LocalRef<M>, bool, M, Vec<LocalRef<M>>, Option<Box<dyn FnOnce()>>),
                 Full(M),
                 Closed(M),
             }
@@ -683,7 +691,7 @@ where
                             if lru_enabled {
                                 lru_list.touch(*lru_idx);
                             }
-                            Route::SendActive(addr, false, msg, Vec::new())
+                            Route::SendActive(addr, false, msg, Vec::new(), None)
                         }
                         Some(EntitySlot::Passivating { pending, .. }) => {
                             if pending.len() < buf_cap {
@@ -693,13 +701,17 @@ where
                             Route::Full(msg)
                         }
                         None => {
-                            let (addr, victims) = spawn_entity_locked(
+                            let SpawnedEntity {
+                                addr,
+                                victims,
+                                launch,
+                            } = spawn_entity_locked(
                                 &self.inner,
                                 &mut inner,
                                 id.clone(),
                                 VecDeque::new(),
                             );
-                            Route::SendActive(addr, true, msg, victims)
+                            Route::SendActive(addr, true, msg, victims, Some(launch))
                         }
                     }
                 }
@@ -708,7 +720,10 @@ where
             match route {
                 Route::Full(m) => return Err(ShardError::Full(m)),
                 Route::Closed(m) => return Err(ShardError::Closed(m)),
-                Route::SendActive(addr, freshly_spawned, m, victims) => {
+                Route::SendActive(addr, freshly_spawned, m, victims, launch) => {
+                    if let Some(launch) = launch {
+                        launch();
+                    }
                     for victim in victims {
                         let _ = victim.passivate();
                     }
@@ -969,12 +984,18 @@ where
     }
 }
 
+struct SpawnedEntity<M> {
+    addr: LocalRef<M>,
+    victims: Vec<LocalRef<M>>,
+    launch: Box<dyn FnOnce()>,
+}
+
 fn spawn_entity_locked<Id, A, F, R, B>(
     region_rc: &SharedRegionInner<Id, A, F, R, B>,
     inner: &mut RegionInner<Id, A, F, R, B>,
     entity_id: Id,
     mut prefill: VecDeque<(A::Msg, Option<TraceContext>)>,
-) -> (LocalRef<A::Msg>, Vec<LocalRef<A::Msg>>)
+) -> SpawnedEntity<A::Msg>
 where
     Id: Ord + Clone + 'static,
     A: Actor,
@@ -1043,24 +1064,30 @@ where
     let region_for_exit = Rc::clone(region_rc);
     let id_for_exit = entity_id;
     let on_exit = Box::new(move |_reason: ExitReason| {
-        let (waiters, shutdown_waiters, dropped_pending, lru_victims) = {
+        let (waiters, shutdown_waiters, dropped_pending, lru_victims, respawn_launch) = {
             let mut inner = region_for_exit.borrow_mut();
             let prev = inner.entities.remove(&id_for_exit);
             match prev {
                 Some(EntitySlot::Passivating { pending, waiters })
                     if !inner.closing && !pending.is_empty() =>
                 {
-                    let (_, victims) = spawn_entity_locked(
+                    let spawned = spawn_entity_locked(
                         &region_for_exit,
                         &mut inner,
                         id_for_exit.clone(),
                         pending,
                     );
-                    (waiters, Vec::new(), VecDeque::new(), victims)
+                    (
+                        waiters,
+                        Vec::new(),
+                        VecDeque::new(),
+                        spawned.victims,
+                        Some(spawned.launch),
+                    )
                 }
                 Some(EntitySlot::Passivating { pending, waiters }) => {
                     let sw = inner.wake_shutdown_if_empty();
-                    (waiters, sw, pending, Vec::new())
+                    (waiters, sw, pending, Vec::new(), None)
                 }
                 Some(EntitySlot::Active { lru_idx, .. }) => {
                     inner.active_count = inner.active_count.saturating_sub(1);
@@ -1068,16 +1095,19 @@ where
                         inner.lru_list.remove(lru_idx);
                     }
                     let sw = inner.wake_shutdown_if_empty();
-                    (Vec::new(), sw, VecDeque::new(), Vec::new())
+                    (Vec::new(), sw, VecDeque::new(), Vec::new(), None)
                 }
                 None => {
                     let sw = inner.wake_shutdown_if_empty();
-                    (Vec::new(), sw, VecDeque::new(), Vec::new())
+                    (Vec::new(), sw, VecDeque::new(), Vec::new(), None)
                 }
             }
         };
 
         drop(dropped_pending);
+        if let Some(launch) = respawn_launch {
+            launch();
+        }
         for victim in lru_victims {
             let _ = victim.passivate();
         }
@@ -1098,23 +1128,29 @@ where
 
     let self_local = Some(addr.clone());
     let rt_spawn = runtime.clone();
-    rt_spawn.spawn_local(run_actor_with_guard(
-        actor_id,
-        factory,
-        rx,
-        None,
-        self_local,
-        actor_config,
-        runtime,
-        boundary,
-        runtime_handle,
-        dyn_boundary,
-        hooks,
-        (),
-        |_, _| {},
-    ));
+    let launch: Box<dyn FnOnce()> = Box::new(move || {
+        rt_spawn.spawn_local(run_actor_with_guard(
+            actor_id,
+            factory,
+            rx,
+            None,
+            self_local,
+            actor_config,
+            runtime,
+            boundary,
+            runtime_handle,
+            dyn_boundary,
+            hooks,
+            (),
+            |_, _| {},
+        ));
+    });
 
-    (addr, victims)
+    SpawnedEntity {
+        addr,
+        victims,
+        launch,
+    }
 }
 
 impl<Id, A, F, R, B> RegionTarget<Id, A::Msg> for LocalShardRegion<Id, A, F, R, B>
@@ -1169,5 +1205,113 @@ where
         make_msg: impl FnOnce(C) -> A::Msg,
     ) -> impl Future<Output = Result<C::Output, AskError>> {
         self.ask_timeout(id, duration, make_msg)
+    }
+}
+
+#[cfg(test)]
+mod eager_spawn_tests {
+    use super::*;
+    use crate::{actor::ActorContext, runner::NoCatchBoundary, runtime::Instant};
+    use alloc::{boxed::Box, rc::Rc};
+    use core::{
+        cell::RefCell,
+        future::Future,
+        pin::Pin,
+        task::{Context, Poll, Waker},
+        time::Duration,
+    };
+
+    /// Runtime mimicking Glommio / `glommio-core` eager-poll `spawn_local`:
+    /// immediately polls every newly spawned future once synchronously before
+    /// returning from `spawn_local`.
+    type EagerTask = Pin<Box<dyn Future<Output = ()>>>;
+
+    #[derive(Clone, Default)]
+    struct EagerPollRuntime {
+        tasks: Rc<RefCell<Vec<EagerTask>>>,
+    }
+
+    impl EagerPollRuntime {
+        fn drain(&self) {
+            let waker = Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            for _ in 0..16 {
+                let pending = core::mem::take(&mut *self.tasks.borrow_mut());
+                if pending.is_empty() {
+                    break;
+                }
+                let mut still = Vec::new();
+                for mut fut in pending {
+                    if fut.as_mut().poll(&mut cx).is_pending() {
+                        still.push(fut);
+                    }
+                }
+                self.tasks.borrow_mut().extend(still);
+            }
+        }
+    }
+
+    impl ActorRuntime for EagerPollRuntime {
+        type SleepFuture = core::future::Ready<()>;
+
+        fn spawn_local<F: Future<Output = ()> + 'static>(&self, future: F) {
+            let mut boxed: Pin<Box<dyn Future<Output = ()>>> = Box::pin(future);
+            let waker = Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            if boxed.as_mut().poll(&mut cx).is_pending() {
+                self.tasks.borrow_mut().push(boxed);
+            }
+        }
+
+        fn need_preempt(&self) -> bool {
+            false
+        }
+
+        async fn yield_if_needed(&self) {}
+
+        fn now(&self) -> Instant {
+            Instant::from_nanos(0)
+        }
+
+        fn sleep(&self, _duration: Duration) -> Self::SleepFuture {
+            core::future::ready(())
+        }
+    }
+
+    struct PingActor;
+
+    impl Actor for PingActor {
+        type Msg = ReplyTo<u32>;
+        type Error = core::convert::Infallible;
+
+        async fn handle(
+            &mut self,
+            msg: Self::Msg,
+            _ctx: &mut ActorContext<Self>,
+        ) -> Result<(), Self::Error> {
+            let _ = msg.send(42);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn eager_poll_runtime_spawn_local_does_not_reenter_region_refcell() {
+        let rt = EagerPollRuntime::default();
+        let region = LocalShardRegion::new(
+            NodeId(0),
+            ShardId(0),
+            EntityConfig::default(),
+            |_id: &String| PingActor,
+            rt.clone(),
+            NoCatchBoundary,
+        );
+        let (reply, mut rx) = ReplyTo::<u32>::channel();
+        region
+            .try_tell(String::from("alice"), reply)
+            .expect("eager spawn_local must not panic on RefCell borrow");
+        rt.drain();
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        assert_eq!(Pin::new(&mut rx).poll(&mut cx), Poll::Ready(Ok(42)));
     }
 }
