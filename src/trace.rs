@@ -602,3 +602,36 @@ pub async fn with_trace_context<F: Future>(trace: Option<TraceContext>, fut: F) 
     })
     .await
 }
+
+/// Runs `fut` under `trace` when `feature = "std"` is enabled, or awaits `fut` directly under `#![no_std]`.
+#[cfg(feature = "cluster")]
+pub(crate) async fn with_ambient_trace<F: core::future::Future>(
+    trace: Option<TraceContext>,
+    fut: F,
+) -> F::Output {
+    #[cfg(feature = "std")]
+    {
+        with_trace_context(trace, fut).await
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        let _ = trace;
+        fut.await
+    }
+}
+
+/// Executes synchronous `f` under `trace` when `feature = "std"` is enabled, or directly under `#![no_std]`.
+#[cfg(feature = "cluster")]
+#[inline]
+pub(crate) fn in_ambient_trace<R>(trace: Option<TraceContext>, f: impl FnOnce() -> R) -> R {
+    #[cfg(feature = "std")]
+    {
+        let _guard = enter_trace_context(trace);
+        f()
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        let _ = trace;
+        f()
+    }
+}

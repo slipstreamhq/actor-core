@@ -14,6 +14,9 @@ extern crate alloc;
 extern crate std;
 
 pub mod actor;
+pub mod actor_ref;
+#[cfg(feature = "cluster")]
+pub mod cluster;
 pub mod crdt;
 pub mod error;
 pub mod fsm;
@@ -27,6 +30,8 @@ pub mod observer;
 #[cfg(feature = "std")]
 pub mod panic;
 pub mod persistence;
+pub mod persistent_term;
+pub mod pool;
 pub mod projection;
 pub mod pubsub;
 pub mod receptionist;
@@ -39,6 +44,12 @@ pub mod runner;
 pub mod runtime;
 #[cfg(any(feature = "postcard", feature = "serde-json"))]
 pub mod serde_codecs;
+pub mod sharded;
+pub mod shared_ext;
+pub mod shared_pubsub;
+pub mod shared_receptionist;
+pub mod shared_sharding;
+pub mod shared_testkit;
 pub mod sharding;
 #[cfg(any(feature = "sim", test))]
 pub mod sim;
@@ -52,10 +63,13 @@ pub mod stream_graph;
 #[cfg(feature = "stream")]
 pub mod stream_ops;
 #[cfg(feature = "stream")]
+pub mod stream_sharded;
+#[cfg(feature = "stream")]
 pub mod stream_shared;
 pub mod supervision;
 pub mod supervisor;
 mod sync_loom;
+pub mod system;
 pub mod testkit;
 pub mod timer;
 pub mod trace;
@@ -65,6 +79,7 @@ pub mod window;
 
 pub use crate::{
     actor::{Actor, ActorContext, LinkHandle, ShardServices, Signal, SignalSender},
+    actor_ref::{ActorRef, ActorSendFuture, Recipient},
     crdt::{
         Crdt, CrdtData, CrdtDot, CrdtKind, GCounter, LWWMap, LWWRegister, MAX_CRDT_ENTRIES,
         MAX_CRDT_KEY_BYTES, MAX_CRDT_VALUE_BYTES, ORSet, PNCounter, decode_crdt_data,
@@ -101,6 +116,8 @@ pub use crate::{
         PersistContext, PersistEffect, PersistenceConfig, PersistenceId, PersistenceIdError,
         PersistentActor, PersistentActorAdapter, RawBytesCodec, SnapshotRecord, SnapshotStore,
     },
+    persistent_term::{LocalTermReader, PersistentTerm},
+    pool::{PoolConfig, PoolRouter},
     projection::{
         InMemoryOffsetStore, ProjectionConfig, ProjectionError, ProjectionHandler,
         ProjectionOffset, ProjectionOffsetStore, ProjectionRunner, TaggedEventEnvelope,
@@ -162,7 +179,24 @@ pub use crate::{
         NoCatchBoundary, PollBoundary, RunnerHooks, run_actor, run_actor_with_guard,
         run_actor_with_handles,
     },
-    runtime::{ActorRuntime, Instant, RuntimeHandle, timeout},
+    runtime::{
+        ActorRuntime, AmbientTimer, GateGuard, GatedActorRuntime, Instant, NoAmbientTimer,
+        RuntimeHandle, ShutdownGate, TaskGate, ambient_timeout, timeout,
+    },
+    sharded::{
+        ShardControlCmd, ShardInvoker, ShardedCore, ShardedObserverHandle, run_shard_control_loop,
+    },
+    shared_ext::{
+        SharedContextExt, SharedFnContextExt, SharedFsmContextExt, SharedPersistContextExt,
+        SharedStateContextExt, SharedSupervisorExt, SharedSupervisorHandleExt,
+    },
+    shared_pubsub::EventBus,
+    shared_receptionist::{GroupRouter, Receptionist},
+    shared_sharding::{
+        DirectShardTransport, ShardEndpoint, ShardRegion, ShardTransport, spawn_shard_endpoint,
+        spawn_shard_endpoint_on,
+    },
+    shared_testkit::TestProbe,
     sharding::{EntityConfig, HashPartitioner, LocalShardRegion, Partitioner},
     state_store::{
         ConflictAction, DurableStateActor, DurableStateAdapter, DurableStateConfig,
@@ -175,6 +209,7 @@ pub use crate::{
         SupervisorBuilder, SupervisorConfig, SupervisorError, SupervisorHandle, SupervisorMsg,
         TreeStrategy,
     },
+    system::{ActorSystem, SystemMetrics},
     testkit::{LocalTestProbe, ProbeError},
     timer::TimerHandle,
     trace::{
@@ -231,10 +266,16 @@ pub use crate::{
     trace::{TraceScopeGuard, enter_trace_context, with_trace_context},
 };
 
+#[cfg(feature = "cluster")]
+pub use crate::{actor_ref::RemoteActorTarget, shared_sharding::EntityWatchReply};
+
 #[cfg(feature = "stream")]
-pub use crate::stream_shared::{
-    SharedCancelHandle, SharedKillSwitch, SharedQueueOfferFuture, SharedQueueProducer,
-    SharedSourceQueue, shared_source_queue,
+pub use crate::{
+    stream_sharded::{PipelineHandle, SharedSourceExt},
+    stream_shared::{
+        SharedCancelHandle, SharedKillSwitch, SharedQueueOfferFuture, SharedQueueProducer,
+        SharedSourceQueue, shared_source_queue,
+    },
 };
 
 #[cfg(any(feature = "postcard", feature = "serde-json"))]
@@ -425,5 +466,521 @@ mod nostd_shared_tests {
         let len_before = buf.len();
         assert!(tiny.encode(&val, &mut buf).is_err());
         assert_eq!(buf.len(), len_before);
+    }
+
+    #[derive(Clone)]
+    struct SimGatedRuntime {
+        sim: sim::SimRuntime,
+        gate: TaskGate,
+    }
+
+    impl ActorRuntime for SimGatedRuntime {
+        type SleepFuture = sim::SimSleepFuture;
+
+        fn now(&self) -> Instant {
+            self.sim.now()
+        }
+
+        fn sleep(&self, dur: core::time::Duration) -> Self::SleepFuture {
+            self.sim.sleep(dur)
+        }
+
+        fn yield_if_needed(&self) -> impl core::future::Future<Output = ()> {
+            self.sim.yield_if_needed()
+        }
+
+        fn spawn_local<F>(&self, fut: F)
+        where
+            F: core::future::Future<Output = ()> + 'static,
+        {
+            self.sim.spawn_local(fut);
+        }
+
+        fn need_preempt(&self) -> bool {
+            self.sim.need_preempt()
+        }
+    }
+
+    impl GatedActorRuntime for SimGatedRuntime {
+        type Gate = TaskGate;
+        type Guard = GateGuard;
+        type Timer = NoAmbientTimer;
+        type Boundary = NoCatchBoundary;
+
+        fn new_gated() -> (Self, Self::Gate) {
+            let gate = TaskGate::new();
+            let rt = Self {
+                sim: sim::SimRuntime::new(),
+                gate: gate.clone(),
+            };
+            (rt, gate)
+        }
+
+        fn try_acquire_guard(&self) -> Option<Self::Guard> {
+            self.gate.try_acquire_guard()
+        }
+
+        fn spawn_unguarded<F>(&self, future: F)
+        where
+            F: core::future::Future<Output = ()> + 'static,
+        {
+            self.sim.spawn_local(future);
+        }
+
+        fn boundary(&self, _policy: PanicPolicy) -> Self::Boundary {
+            NoCatchBoundary
+        }
+    }
+
+    #[test]
+    fn task_gate_multi_waiter_close_wakes_all_waiters() {
+        use alloc::sync::Arc;
+        use core::future::Future;
+        use core::pin::pin;
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        use core::task::{Context, Poll, Waker};
+
+        struct Hit(AtomicUsize);
+        impl std::task::Wake for Hit {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let gate = TaskGate::new();
+        let guard = gate.try_acquire_guard().expect("open gate enters");
+
+        let w1 = Arc::new(Hit(AtomicUsize::new(0)));
+        let w2 = Arc::new(Hit(AtomicUsize::new(0)));
+        let waker1 = Waker::from(Arc::clone(&w1));
+        let waker2 = Waker::from(Arc::clone(&w2));
+        let mut cx1 = Context::from_waker(&waker1);
+        let mut cx2 = Context::from_waker(&waker2);
+
+        let mut close1 = pin!(gate.close());
+        let mut close2 = pin!(gate.close());
+
+        assert!(matches!(close1.as_mut().poll(&mut cx1), Poll::Pending));
+        assert!(matches!(close2.as_mut().poll(&mut cx2), Poll::Pending));
+        assert!(!gate.is_open());
+        assert!(gate.try_acquire_guard().is_none());
+
+        drop(guard);
+        assert_eq!(w1.0.load(Ordering::Relaxed), 1);
+        assert_eq!(w2.0.load(Ordering::Relaxed), 1);
+        assert!(matches!(close1.as_mut().poll(&mut cx1), Poll::Ready(())));
+        assert!(matches!(close2.as_mut().poll(&mut cx2), Poll::Ready(())));
+    }
+
+    #[test]
+    fn nostd_actor_system_orchestration_and_pool_resize_cancel_safety() {
+        use alloc::string::String;
+        use alloc::sync::Arc;
+        use core::future::Future;
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        use core::task::{Context, Waker};
+
+        struct Counter {
+            total: u64,
+        }
+
+        enum CounterMsg {
+            Add(u64),
+            Get(ReplyTo<u64>),
+        }
+
+        impl Actor for Counter {
+            type Msg = CounterMsg;
+            type Error = core::convert::Infallible;
+            async fn handle(
+                &mut self,
+                msg: Self::Msg,
+                _ctx: &mut ActorContext<Self>,
+            ) -> Result<(), Self::Error> {
+                match msg {
+                    CounterMsg::Add(v) => self.total += v,
+                    CounterMsg::Get(reply) => {
+                        let _ = reply.send(self.total);
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let sim = sim::SimRuntime::new();
+        let gate = TaskGate::new();
+        let rt = SimGatedRuntime {
+            sim: sim.clone(),
+            gate: gate.clone(),
+        };
+        let system = ActorSystem::with_shard_and_runtime(NodeId(1), ShardId(0), rt.clone(), gate);
+
+        // EventBus + Receptionist + GroupRouter + Recipient + TestProbe + PersistentTerm + PoolRouter
+        let bus = EventBus::<NoAmbientTimer>::new();
+        let receptionist = Receptionist::<NoAmbientTimer>::new();
+        let probe = TestProbe::<u64, NoAmbientTimer>::new();
+        let probe_ref = probe.actor_ref();
+
+        let echo = system.spawn_fn_shared(|msg: (u64, ReplyTo<u64>), _ctx| {
+            let _ = msg.1.send(msg.0 * 2);
+            Ok::<(), core::convert::Infallible>(())
+        });
+        let recipient: Recipient<u64, NoAmbientTimer> = echo.recipient(|v: u64| {
+            let (tx, _rx) = ReplyTo::channel();
+            (v, tx)
+        });
+        assert!(recipient.try_tell(5).is_ok());
+
+        let topic = Topic::<u64>::new("ticks");
+        let _sub = bus.subscribe(&topic, probe_ref.clone()).unwrap();
+        assert_eq!(bus.publish(&topic, 42u64).unwrap(), 1);
+        assert_eq!(probe.try_recv(), Some(42));
+
+        let key = ServiceKey::<u64>::new("workers");
+        receptionist.register(&key, probe_ref.clone()).unwrap();
+        let group = GroupRouter::new(receptionist.clone(), &key, RoutingStrategy::RoundRobin)
+            .unwrap();
+        assert!(group.try_tell(99).is_ok());
+        assert_eq!(probe.try_recv(), Some(99));
+
+        // ShardRegion over DirectShardTransport + PersistentTerm
+        let ep = spawn_shard_endpoint(
+            &system,
+            EntityConfig::default(),
+            PanicPolicy::Isolate,
+            |_id: &String| Counter { total: 0 },
+        );
+        let region = ShardRegion::new(
+            DirectShardTransport::from_endpoints(alloc::vec![ep]),
+            HashPartitioner,
+        );
+
+        let (ctrl_tx, ctrl_rx) = shared_mailbox::<ShardControlCmd<SimGatedRuntime>>(
+            ActorId::new(NodeId(1), ShardId(0), LocalId(999)),
+            MailboxConfig::bounded(16),
+        );
+        let sys_for_ctrl = system.clone();
+        sim.spawn_local(async move {
+            run_shard_control_loop(sys_for_ctrl, ctrl_rx).await;
+        });
+        let core = ShardedCore::from_shards(
+            NodeId(1),
+            PanicPolicy::Isolate,
+            alloc::vec![ctrl_tx],
+        );
+
+        let sys_for_block = system.clone();
+        let rt_for_block = rt.clone();
+        sim.block_on(async move {
+            let term = core.create_persistent_term(123u64).await.unwrap();
+            let pool = sys_for_block
+                .spawn_pool(
+                    PoolConfig::default().with_pool_size(2),
+                    || Counter { total: 0 },
+                )
+                .await
+                .unwrap();
+
+            region
+                .tell(String::from("acct-1"), CounterMsg::Add(7))
+                .await
+                .unwrap();
+            let got = timeout(
+                &rt_for_block,
+                core::time::Duration::from_secs(1),
+                region.ask(String::from("acct-1"), CounterMsg::Get),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(got, 7);
+
+            pool.tell(CounterMsg::Add(10)).await.unwrap();
+            assert_eq!(term.local_reader(&sys_for_block).unwrap().with(|v| *v), 123);
+            assert_eq!(term.put(456u64).await, 2);
+            assert_eq!(term.local_reader(&sys_for_block).unwrap().with(|v| *v), 456);
+
+            // Resize pool up and down and verify cancellation safety of concurrent resize waiters.
+            assert_eq!(pool.resize(3).await.unwrap(), 3);
+            assert_eq!(pool.pool_size(), 3);
+
+            struct NoopWake(AtomicUsize);
+            impl std::task::Wake for NoopWake {
+                fn wake(self: Arc<Self>) {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            let w = Waker::from(Arc::new(NoopWake(AtomicUsize::new(0))));
+            let mut cx = Context::from_waker(&w);
+
+            // Start three resizes; drop the middle future while parked on the resize lock
+            // and verify the third completes without deadlocking.
+            {
+                let mut f1 = alloc::boxed::Box::pin(pool.resize(4));
+                let mut f2 = alloc::boxed::Box::pin(pool.resize(2));
+                let mut f3 = alloc::boxed::Box::pin(pool.resize(1));
+                let _ = f1.as_mut().poll(&mut cx);
+                let _ = f2.as_mut().poll(&mut cx);
+                let _ = f3.as_mut().poll(&mut cx);
+                drop(f2);
+                assert_eq!(f1.await.unwrap(), 4);
+                assert_eq!(f3.await.unwrap(), 1);
+            }
+            assert_eq!(pool.pool_size(), 1);
+
+            pool.shutdown();
+            region.shutdown().await;
+            let _ = core
+                .shutdown_shards(Some(core::time::Duration::from_secs(1)))
+                .await;
+        });
+
+        assert_eq!(system.metrics().active_actors, 0);
+    }
+
+    #[cfg(feature = "stream")]
+    #[test]
+    fn nostd_actor_system_stream_pipeline_works() {
+        let sim = sim::SimRuntime::new();
+        let gate = TaskGate::new();
+        let rt = SimGatedRuntime {
+            sim: sim.clone(),
+            gate: gate.clone(),
+        };
+        let system = ActorSystem::with_shard_and_runtime(NodeId(1), ShardId(0), rt.clone(), gate);
+
+        let collected = alloc::rc::Rc::new(core::cell::RefCell::new(Vec::new()));
+        let collected_sink = alloc::rc::Rc::clone(&collected);
+
+        let mut handle = system.spawn_pipeline_2(
+            IterProducer::new(alloc::vec![1u32, 2, 3, 4]),
+            AsyncFnBatchSink::new(move |_batch_id: u64, items: Vec<u32>| {
+                let collected_sink = alloc::rc::Rc::clone(&collected_sink);
+                async move {
+                    collected_sink.borrow_mut().extend(items);
+                    Ok::<_, &'static str>(())
+                }
+            }),
+            NoopAcknowledger,
+            StageConfig::default(),
+            BatchConfig::default(),
+        );
+
+        let sys_for_block = system.clone();
+        sim.block_on(async move {
+            let metrics = handle.wait_complete().await.unwrap().unwrap();
+            assert_eq!(metrics.items_out, 4);
+            sys_for_block
+                .shutdown_timeout(core::time::Duration::from_secs(1))
+                .await;
+        });
+        assert_eq!(*collected.borrow(), alloc::vec![1, 2, 3, 4]);
+    }
+
+    #[cfg(feature = "cluster")]
+    #[test]
+    fn nostd_cluster_core_orchestration_works() {
+        use crate::cluster::{
+            AsyncFrameRead, AsyncFrameWrite, ClusterCoreConfig, ClusterDriver, ClusterError,
+            ClusterIoError, ClusterIoErrorKind, ClusterNodeCore, ClusterPublisher, DialFuture,
+            FrameReader, InMemoryRaftStateStorage, NodeTransportContext, OutboundLane,
+            OutboundSessionRef, RaftStateStorage, SeedDirectory, ShutdownSignal,
+            record_bound_listen_addr,
+        };
+        use crate::remote::{NodeEpoch, RaftPersistentState, TopologyProvider, WireFrame, encode_frame};
+        use alloc::{boxed::Box, sync::Arc};
+        use core::{
+            future::Future,
+            net::{IpAddr, Ipv4Addr, SocketAddr},
+            pin::Pin,
+            sync::atomic::{AtomicU64, Ordering},
+            time::Duration,
+        };
+
+        struct DummyStream;
+        impl AsyncFrameRead for DummyStream {
+            async fn read_into_vec(&mut self, _buf: &mut Vec<u8>) -> Result<usize, ClusterIoError> {
+                Ok(0)
+            }
+        }
+        impl AsyncFrameWrite for DummyStream {
+            async fn write_all_slices(&mut self, _bufs: &[&[u8]]) -> Result<(), ClusterIoError> {
+                Ok(())
+            }
+        }
+
+        #[derive(Debug)]
+        struct NoopSimDriver {
+            ticks_ns: AtomicU64,
+        }
+
+        impl ClusterDriver<SimGatedRuntime> for NoopSimDriver {
+            type DialStream = DummyStream;
+
+            fn now(&self) -> Instant {
+                Instant::from_nanos(self.ticks_ns.fetch_add(1_000_000, Ordering::Relaxed))
+            }
+
+            fn dial<'a>(
+                &'a self,
+                _addr: SocketAddr,
+                _timeout: Duration,
+                _ctx: &'a Arc<NodeTransportContext<SimGatedRuntime, Self>>,
+                _runtime: &'a SimGatedRuntime,
+                _link_stop: Option<&'a ShutdownSignal>,
+            ) -> DialFuture<'a, Self::DialStream> {
+                Box::pin(async move {
+                    Some(Err(ClusterIoError::new(
+                        ClusterIoErrorKind::ConnectionRefused,
+                        "sim driver does not dial",
+                    )))
+                })
+            }
+
+            fn run_dialed_session(
+                &self,
+                _stream: Self::DialStream,
+                _reader: FrameReader,
+                _lane: OutboundLane,
+                _conn_stop: ShutdownSignal,
+                _effective_max_frame: usize,
+                _outbound_state: OutboundSessionRef,
+                _ctx: Arc<NodeTransportContext<SimGatedRuntime, Self>>,
+                _runtime: SimGatedRuntime,
+            ) -> Pin<Box<dyn Future<Output = ()>>> {
+                Box::pin(async move {})
+            }
+
+            fn start_inbound_listener(
+                &self,
+                ctx: Arc<NodeTransportContext<SimGatedRuntime, Self>>,
+            ) -> Pin<Box<dyn Future<Output = Result<SocketAddr, ClusterError>>>> {
+                Box::pin(async move {
+                    let addr = ctx.config.listen_addr;
+                    record_bound_listen_addr(&ctx, addr);
+                    Ok(addr)
+                })
+            }
+        }
+
+        let sim = sim::SimRuntime::new();
+        let gate = TaskGate::new();
+        let rt = SimGatedRuntime {
+            sim: sim.clone(),
+            gate: gate.clone(),
+        };
+        let system = ActorSystem::with_shard_and_runtime(NodeId(1), ShardId(0), rt.clone(), gate);
+        let (ctrl_tx, ctrl_rx) =
+            shared_mailbox(ActorId::new(NodeId(1), ShardId(0), LocalId(0)), MailboxConfig::default());
+        let core =
+            ShardedCore::from_shards(NodeId(1), PanicPolicy::default(), alloc::vec![ctrl_tx]);
+        {
+            let sys = system.clone();
+            rt.spawn_local(async move {
+                sharded::run_shard_control_loop(sys, ctrl_rx).await;
+            });
+        }
+
+        let listen_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 19_001);
+        let cfg = ClusterCoreConfig::new(NodeId(1), listen_addr).with_node_epoch(NodeEpoch(42));
+        let driver = NoopSimDriver {
+            ticks_ns: AtomicU64::new(1_000_000),
+        };
+
+        sim.block_on(async move {
+            // Verify FrameReader + OutboundLane + SeedDirectory + InMemoryRaftStateStorage in no_std.
+            let mut encoded = Vec::new();
+            encode_frame(
+                &WireFrame::Ping {
+                    seq: 7,
+                    sent_ns: 99,
+                },
+                true,
+                1024,
+                &mut encoded,
+            )
+            .unwrap();
+            let lane = OutboundLane::new(4);
+            assert!(lane.push_data(alloc::vec![1u8]).is_ok());
+            assert!(lane.push_control(alloc::vec![2u8]));
+            let batch = lane.next_batch(4).await.unwrap();
+            assert_eq!(batch, alloc::vec![alloc::vec![2u8], alloc::vec![1u8]]);
+
+            let seeds = SeedDirectory::new(&[listen_addr]);
+            assert_eq!(seeds.snapshot(), alloc::vec![listen_addr]);
+
+            let storage = InMemoryRaftStateStorage::new();
+            assert!(storage.load().await.unwrap().is_none());
+            let persisted = RaftPersistentState {
+                current_term: 3,
+                voted_for: Some(NodeId(1)),
+                snapshot: None,
+                log: Vec::new(),
+            };
+            storage.persist(persisted.clone()).await.unwrap();
+            assert_eq!(storage.load().await.unwrap().unwrap().current_term, 3);
+
+            // Boot ClusterNodeCore completely in no_std over SimRuntime!
+            let node = ClusterNodeCore::start(core.clone(), cfg, driver)
+                .await
+                .unwrap();
+            assert_eq!(node.node_id(), NodeId(1));
+            assert_eq!(node.listen_addr(), listen_addr);
+
+            // Confirm ClusterPublisher was registered as a shard service.
+            let has_pub = core
+                .exec_on_shard(ShardId::LOCAL, |sys| {
+                    sys.services()
+                        .get::<ClusterPublisher<SimGatedRuntime, NoopSimDriver>>()
+                        .is_some()
+                })
+                .await
+                .unwrap();
+            assert!(has_pub);
+
+            // Exercise CRDT GCounter in no_std.
+            let count = node.crdt_gcounter_inc("hits", 5).unwrap();
+            assert_eq!(count, 5);
+            assert_eq!(node.crdt_gcounter_get("hits"), 5);
+
+            // Exercise cluster topic pub/sub delivering to a real actor in no_std.
+            let received = Arc::new(crate::sync_loom::Mutex::new(Vec::<Vec<u8>>::new()));
+            let recv_clone = Arc::clone(&received);
+            let sub_actor = core
+                .spawn_on_shard(ShardId::LOCAL, move || {
+                    let recv = Arc::clone(&recv_clone);
+                    FnActor::new(move |msg: Vec<u8>, _ctx: &mut FnContext<Vec<u8>>| {
+                        recv.lock().push(msg);
+                        Ok::<_, &'static str>(())
+                    })
+                })
+                .await
+                .unwrap();
+            let topic = Topic::<Vec<u8>>::new("events");
+            let sub = node
+                .subscribe_cluster_topic(&topic, &sub_actor, RawBytesCodec)
+                .unwrap();
+            let delivered = node
+                .publish_cluster_topic(&topic, alloc::vec![9u8, 8u8], &RawBytesCodec)
+                .unwrap();
+            assert_eq!(delivered, 1);
+            rt.sleep(Duration::from_millis(1)).await;
+            assert_eq!(*received.lock(), alloc::vec![alloc::vec![9u8, 8u8]]);
+            assert!(node.unsubscribe_cluster_topic(sub));
+
+            // Exercise Raft single-node topology startup with InMemoryRaftStateStorage.
+            let raft = node
+                .start_raft_topology(
+                    crate::cluster::RaftClusterConfig::new(4, &[(NodeId(1), 1)])
+                        .with_storage(Arc::new(InMemoryRaftStateStorage::new())),
+                )
+                .await
+                .unwrap();
+            assert_eq!(raft.num_tablets(), 4);
+
+            // Clean shutdown.
+            node.shutdown().await;
+            let _ = core.shutdown_shards(Some(Duration::from_secs(1))).await;
+        });
     }
 }

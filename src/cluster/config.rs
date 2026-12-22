@@ -1,0 +1,548 @@
+//! `#![no_std]` configuration, portable I/O error, cluster error, and metrics types.
+
+use alloc::{collections::BTreeMap, string::String, vec::Vec};
+use core::{fmt, net::SocketAddr, time::Duration};
+
+use crate::{
+    cluster::discovery::{DEFAULT_SEED_DISCOVERY_INTERVAL, SeedDiscovery, SharedSeedDiscovery},
+    id::NodeId,
+    remote::{DEFAULT_REMOTE_MAX_FRAME_BYTES, DowningPolicy, NodeEpoch, SwimConfig},
+    sync_loom::Arc,
+};
+
+/// Portable transport I/O error classification shared across `#![no_std]` bare-metal,
+/// Linux `io_uring` Glommio, and Tokio cluster transports.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ClusterIoErrorKind {
+    /// Operation exceeded its deadline (`ETIMEDOUT`).
+    TimedOut,
+    /// Remote peer refused the connection (`ECONNREFUSED`).
+    ConnectionRefused,
+    /// Remote peer reset the connection (`ECONNRESET`).
+    ConnectionReset,
+    /// Connection was aborted locally or by the transport (`ECONNABORTED`).
+    ConnectionAborted,
+    /// Write attempted on a closed pipe/socket (`EPIPE`).
+    BrokenPipe,
+    /// Peer closed stream unexpectedly (`EOF`).
+    UnexpectedEof,
+    /// Non-blocking operation would block (`EAGAIN` / `EWOULDBLOCK`).
+    WouldBlock,
+    /// Write returned zero bytes before finishing (`WriteZero`).
+    WriteZero,
+    /// Requested resource/file/host was not found (`ENOENT`).
+    NotFound,
+    /// Invalid socket or protocol input (`EINVAL`).
+    InvalidInput,
+    /// Operation unsupported on this platform or mode.
+    Unsupported,
+    /// Any other I/O error.
+    #[default]
+    Other,
+}
+
+/// `#![no_std]` transport I/O error with lossless `std::io::Error` conversion under `feature = "std"`.
+#[derive(Debug)]
+pub struct ClusterIoError {
+    kind: ClusterIoErrorKind,
+    message: String,
+    #[cfg(feature = "std")]
+    std_inner: Option<std::io::Error>,
+}
+
+impl ClusterIoError {
+    /// Constructs a new [`ClusterIoError`] with explicit kind and message.
+    pub fn new(kind: ClusterIoErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+            #[cfg(feature = "std")]
+            std_inner: None,
+        }
+    }
+
+    /// Constructs a [`ClusterIoErrorKind::TimedOut`] error.
+    pub fn timed_out(message: impl Into<String>) -> Self {
+        Self::new(ClusterIoErrorKind::TimedOut, message)
+    }
+
+    /// Constructs a [`ClusterIoErrorKind::Other`] error.
+    pub fn other(message: impl Into<String>) -> Self {
+        Self::new(ClusterIoErrorKind::Other, message)
+    }
+
+    /// Returns the portable [`ClusterIoErrorKind`] classification.
+    #[inline]
+    pub const fn kind(&self) -> ClusterIoErrorKind {
+        self.kind
+    }
+
+    /// Returns the human-readable error message.
+    #[inline]
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// Borrows the underlying `std::io::Error` if this error originated from `std::io`.
+    #[cfg(feature = "std")]
+    #[inline]
+    pub fn as_std_io(&self) -> Option<&std::io::Error> {
+        self.std_inner.as_ref()
+    }
+
+    /// Converts this error into a `std::io::Error`, preserving the original error when available.
+    #[cfg(feature = "std")]
+    pub fn into_std_io(self) -> std::io::Error {
+        if let Some(err) = self.std_inner {
+            return err;
+        }
+        std::io::Error::new(self.kind.to_std_io_kind(), self.message)
+    }
+}
+
+impl fmt::Display for ClusterIoError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        #[cfg(feature = "std")]
+        if let Some(ref err) = self.std_inner {
+            return fmt::Display::fmt(err, f);
+        }
+        f.write_str(&self.message)
+    }
+}
+
+impl core::error::Error for ClusterIoError {
+    #[cfg(feature = "std")]
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        self.std_inner
+            .as_ref()
+            .map(|e| e as &(dyn core::error::Error + 'static))
+    }
+}
+
+#[cfg(feature = "std")]
+impl ClusterIoErrorKind {
+    /// Maps a [`std::io::ErrorKind`] to [`ClusterIoErrorKind`].
+    pub const fn from_std_io_kind(kind: std::io::ErrorKind) -> Self {
+        match kind {
+            std::io::ErrorKind::TimedOut => Self::TimedOut,
+            std::io::ErrorKind::ConnectionRefused => Self::ConnectionRefused,
+            std::io::ErrorKind::ConnectionReset => Self::ConnectionReset,
+            std::io::ErrorKind::ConnectionAborted => Self::ConnectionAborted,
+            std::io::ErrorKind::BrokenPipe => Self::BrokenPipe,
+            std::io::ErrorKind::UnexpectedEof => Self::UnexpectedEof,
+            std::io::ErrorKind::WouldBlock => Self::WouldBlock,
+            std::io::ErrorKind::WriteZero => Self::WriteZero,
+            std::io::ErrorKind::NotFound => Self::NotFound,
+            std::io::ErrorKind::InvalidInput => Self::InvalidInput,
+            std::io::ErrorKind::Unsupported => Self::Unsupported,
+            _ => Self::Other,
+        }
+    }
+
+    /// Maps this kind back to [`std::io::ErrorKind`].
+    pub const fn to_std_io_kind(self) -> std::io::ErrorKind {
+        match self {
+            Self::TimedOut => std::io::ErrorKind::TimedOut,
+            Self::ConnectionRefused => std::io::ErrorKind::ConnectionRefused,
+            Self::ConnectionReset => std::io::ErrorKind::ConnectionReset,
+            Self::ConnectionAborted => std::io::ErrorKind::ConnectionAborted,
+            Self::BrokenPipe => std::io::ErrorKind::BrokenPipe,
+            Self::UnexpectedEof => std::io::ErrorKind::UnexpectedEof,
+            Self::WouldBlock => std::io::ErrorKind::WouldBlock,
+            Self::WriteZero => std::io::ErrorKind::WriteZero,
+            Self::NotFound => std::io::ErrorKind::NotFound,
+            Self::InvalidInput => std::io::ErrorKind::InvalidInput,
+            Self::Unsupported => std::io::ErrorKind::Unsupported,
+            Self::Other => std::io::ErrorKind::Other,
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+impl From<std::io::Error> for ClusterIoError {
+    fn from(err: std::io::Error) -> Self {
+        let kind = ClusterIoErrorKind::from_std_io_kind(err.kind());
+        let message = alloc::format!("{err}");
+        Self {
+            kind,
+            message,
+            std_inner: Some(err),
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+impl From<ClusterIoError> for std::io::Error {
+    fn from(err: ClusterIoError) -> Self {
+        err.into_std_io()
+    }
+}
+
+/// Cross-platform TCP keepalive settings applied to cluster sockets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TcpKeepalive {
+    /// Idle duration before the first keepalive probe is sent.
+    pub time: Option<Duration>,
+    /// Interval between consecutive keepalive probes after the first.
+    pub interval: Option<Duration>,
+    /// Maximum number of unanswered keepalive probes (applied on platforms that support it).
+    pub retries: Option<u32>,
+}
+
+impl TcpKeepalive {
+    /// Creates an empty [`TcpKeepalive`] configuration.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            time: None,
+            interval: None,
+            retries: None,
+        }
+    }
+
+    /// Sets the idle duration before the first keepalive probe.
+    #[must_use]
+    pub const fn with_time(mut self, time: Duration) -> Self {
+        self.time = Some(time);
+        self
+    }
+
+    /// Sets the interval between consecutive keepalive probes.
+    #[must_use]
+    pub const fn with_interval(mut self, interval: Duration) -> Self {
+        self.interval = Some(interval);
+        self
+    }
+
+    /// Sets the keepalive retry count (applied on supported Unix platforms).
+    #[must_use]
+    pub const fn with_retries(mut self, retries: u32) -> Self {
+        self.retries = Some(retries);
+        self
+    }
+}
+
+/// Errors returned while starting or operating a cluster node.
+#[derive(Debug)]
+pub enum ClusterError {
+    /// Underlying OS, socket, or transport I/O failure.
+    Io(ClusterIoError),
+    /// Shard runtime, storage, or pool bootstrap error.
+    Runtime(String),
+    /// Internal shard executor channel closed during startup or dispatch.
+    Closed,
+    /// Invalid cluster or tablet configuration.
+    InvalidConfig(String),
+}
+
+impl fmt::Display for ClusterError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(err) => write!(f, "cluster I/O error: {err}"),
+            Self::Runtime(msg) => write!(f, "cluster runtime error: {msg}"),
+            Self::Closed => f.write_str("cluster shard executor closed"),
+            Self::InvalidConfig(msg) => write!(f, "invalid cluster config: {msg}"),
+        }
+    }
+}
+
+impl core::error::Error for ClusterError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Io(err) => Some(err),
+            Self::Runtime(_) | Self::Closed | Self::InvalidConfig(_) => None,
+        }
+    }
+}
+
+impl From<ClusterIoError> for ClusterError {
+    fn from(err: ClusterIoError) -> Self {
+        Self::Io(err)
+    }
+}
+
+#[cfg(feature = "std")]
+impl From<std::io::Error> for ClusterError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(ClusterIoError::from(err))
+    }
+}
+
+/// Point-in-time health and traffic metrics for a cluster node.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClusterMetrics {
+    /// Currently active inbound peer connections.
+    pub active_inbound_connections: usize,
+    /// Currently tracked outbound peer links across shards.
+    pub outbound_links: usize,
+    /// Total frames successfully encoded and queued onto peer links.
+    pub frames_sent: u64,
+    /// Total frames decoded from peer links.
+    pub frames_received: u64,
+    /// Total remote messages transparently redirected after a stale-epoch `NotOwner` hint.
+    pub route_redirects: u64,
+    /// Total inbound connections rejected due to handshake errors or connection cap.
+    pub rejected_inbound_connections: u64,
+    /// Number of remote peers currently tracked as permanently quarantined.
+    pub quarantined_peers: usize,
+    /// Number of active outbound remote death-watch subscriptions on this node.
+    pub active_remote_watches: usize,
+}
+
+/// Generates a wall-clock-derived non-zero [`NodeEpoch`] on `std` targets.
+#[cfg(feature = "std")]
+pub fn default_node_epoch() -> NodeEpoch {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(1);
+    NodeEpoch(nanos.max(1))
+}
+
+/// Runtime-agnostic configuration shared by [`crate::cluster::ClusterNodeCore`] across
+/// Linux `io_uring` Glommio, Tokio, and bare-metal UEFI cluster drivers.
+#[derive(Clone, Debug)]
+pub struct ClusterCoreConfig {
+    /// Logical cluster identifier checked during every `Hello` handshake.
+    pub cluster_id: u64,
+    /// Unique identifier of this node within the cluster.
+    pub node_id: NodeId,
+    /// Boot incarnation of this node (prevents stale session confusion across restarts).
+    pub node_epoch: NodeEpoch,
+    /// Socket address on which Shard 0 binds the node's single listener.
+    pub listen_addr: SocketAddr,
+    /// Optional routable address advertised to peers in SWIM gossip.
+    pub advertise_addr: Option<SocketAddr>,
+    /// Static initial peer directory mapping remote [`NodeId`]s to their listening [`SocketAddr`].
+    pub peers: BTreeMap<NodeId, SocketAddr>,
+    /// Optional SWIM/gossip seed addresses dialed on startup to auto-discover peers.
+    pub seeds: Vec<SocketAddr>,
+    /// Optional pluggable [`SeedDiscovery`] provider polled periodically by Shard 0.
+    pub seed_discovery: Option<SharedSeedDiscovery>,
+    /// Refresh interval for polling [`Self::seed_discovery`] (default `5s`).
+    pub seed_discovery_interval: Duration,
+    /// SWIM gossip, Phi-accrual failure detector, and downing policy configuration.
+    pub swim: SwimConfig,
+    /// Explicitly enables the Shard 0 SWIM gossip driver even when `seeds` is empty.
+    pub gossip_enabled: bool,
+    /// Hard cap on simultaneous outbound remote death-watch subscriptions on this node.
+    pub max_remote_watches: usize,
+    /// Hard maximum frame body size in bytes (enforced before allocating body buffers).
+    pub max_frame_bytes: usize,
+    /// Initial per-connection data-lane frame credits advertised to peers (`>= 1`).
+    pub initial_credits: u32,
+    /// Maximum concurrent pending remote `ask` correlations tracked on this node.
+    pub max_pending_replies: usize,
+    /// Hard cap on simultaneous inbound connections accepted by this node.
+    pub max_inbound_connections: usize,
+    /// Per-connection bounded outbound data-lane queue capacity.
+    pub outbound_queue_capacity: usize,
+    /// Whether to append and verify Castagnoli CRC32C trailers on every wire frame.
+    pub enable_crc32c: bool,
+    /// Maximum duration allowed for an accepted or dialed socket to complete `Hello`/`HelloAck`.
+    pub handshake_timeout: Duration,
+    /// Timeout for dialing a remote peer socket.
+    pub connect_timeout: Duration,
+    /// Initial reconnect backoff after a failed dial or dropped peer connection.
+    pub initial_reconnect_backoff: Duration,
+    /// Maximum reconnect backoff cap.
+    pub max_reconnect_backoff: Duration,
+    /// Optional TCP keepalive probe configuration applied to all cluster sockets.
+    pub tcp_keepalive: Option<TcpKeepalive>,
+    /// Whether to enable `TCP_NODELAY` on cluster sockets (default `true`).
+    pub tcp_nodelay: bool,
+    /// Maximum number of transparent stale-route (`NotOwner`) redirect attempts per send.
+    pub max_route_retries: u8,
+}
+
+impl ClusterCoreConfig {
+    /// Creates a [`ClusterCoreConfig`] with production-safe defaults for `(node_id, listen_addr)`.
+    pub fn new(node_id: NodeId, listen_addr: SocketAddr) -> Self {
+        #[cfg(feature = "std")]
+        let node_epoch = default_node_epoch();
+        #[cfg(not(feature = "std"))]
+        let node_epoch = NodeEpoch(1);
+
+        Self {
+            cluster_id: 1,
+            node_id,
+            node_epoch,
+            listen_addr,
+            advertise_addr: None,
+            peers: BTreeMap::new(),
+            seeds: Vec::new(),
+            seed_discovery: None,
+            seed_discovery_interval: DEFAULT_SEED_DISCOVERY_INTERVAL,
+            swim: SwimConfig::default(),
+            gossip_enabled: false,
+            max_remote_watches: 65_536,
+            max_frame_bytes: DEFAULT_REMOTE_MAX_FRAME_BYTES,
+            initial_credits: 256,
+            max_pending_replies: 65_536,
+            max_inbound_connections: 1024,
+            outbound_queue_capacity: 1024,
+            enable_crc32c: true,
+            handshake_timeout: Duration::from_secs(5),
+            connect_timeout: Duration::from_secs(5),
+            initial_reconnect_backoff: Duration::from_millis(25),
+            max_reconnect_backoff: Duration::from_secs(2),
+            tcp_keepalive: Some(
+                TcpKeepalive::new()
+                    .with_time(Duration::from_secs(30))
+                    .with_interval(Duration::from_secs(10))
+                    .with_retries(3),
+            ),
+            tcp_nodelay: true,
+            max_route_retries: 20,
+        }
+    }
+
+    /// Sets the logical cluster identifier validated during `Hello` handshakes.
+    #[must_use]
+    pub const fn with_cluster_id(mut self, cluster_id: u64) -> Self {
+        self.cluster_id = cluster_id;
+        self
+    }
+
+    /// Overrides the node boot [`NodeEpoch`].
+    #[must_use]
+    pub const fn with_node_epoch(mut self, epoch: NodeEpoch) -> Self {
+        self.node_epoch = epoch;
+        self
+    }
+
+    /// Overrides the routable address advertised to peers in SWIM gossip.
+    #[must_use]
+    pub const fn with_advertise_addr(mut self, addr: SocketAddr) -> Self {
+        self.advertise_addr = Some(addr);
+        self
+    }
+
+    /// Registers an initial remote peer address in the node's peer directory.
+    #[must_use]
+    pub fn with_peer(mut self, peer: NodeId, addr: SocketAddr) -> Self {
+        self.peers.insert(peer, addr);
+        self
+    }
+
+    /// Adds a SWIM/gossip seed [`SocketAddr`] used for masterless peer discovery.
+    #[must_use]
+    pub fn with_seed(mut self, addr: SocketAddr) -> Self {
+        if !self.seeds.contains(&addr) {
+            self.seeds.push(addr);
+        }
+        self.gossip_enabled = true;
+        self
+    }
+
+    /// Adds multiple SWIM/gossip seed addresses for masterless peer discovery.
+    #[must_use]
+    pub fn with_seeds<I>(mut self, seeds: I) -> Self
+    where
+        I: IntoIterator<Item = SocketAddr>,
+    {
+        for addr in seeds {
+            if !self.seeds.contains(&addr) {
+                self.seeds.push(addr);
+            }
+        }
+        if !self.seeds.is_empty() {
+            self.gossip_enabled = true;
+        }
+        self
+    }
+
+    /// Configures a pluggable asynchronous [`SeedDiscovery`] provider and enables gossip.
+    #[must_use]
+    pub fn with_seed_discovery(mut self, discovery: Arc<dyn SeedDiscovery>) -> Self {
+        self.seed_discovery = Some(discovery);
+        self.gossip_enabled = true;
+        self
+    }
+
+    /// Sets the periodic refresh interval for [`Self::seed_discovery`] (clamped to `>= 50ms`).
+    #[must_use]
+    pub fn with_seed_discovery_interval(mut self, interval: Duration) -> Self {
+        self.seed_discovery_interval = interval.max(Duration::from_millis(50));
+        self
+    }
+
+    /// Configures SWIM gossip intervals, Phi-accrual parameters, and downing policy.
+    #[must_use]
+    pub const fn with_swim_config(mut self, swim: SwimConfig) -> Self {
+        self.swim = swim;
+        self.gossip_enabled = true;
+        self
+    }
+
+    /// Overrides the quarantine [`DowningPolicy`] and enables gossip.
+    #[must_use]
+    pub const fn with_downing_policy(mut self, policy: DowningPolicy) -> Self {
+        self.swim.downing_policy = policy;
+        self.gossip_enabled = true;
+        self
+    }
+
+    /// Explicitly enables or disables the Shard 0 SWIM gossip driver.
+    #[must_use]
+    pub const fn with_gossip(mut self, enabled: bool) -> Self {
+        self.gossip_enabled = enabled;
+        self
+    }
+
+    /// Sets the hard cap on simultaneous outbound remote death-watch subscriptions.
+    #[must_use]
+    pub fn with_max_remote_watches(mut self, max: usize) -> Self {
+        self.max_remote_watches = max.max(1);
+        self
+    }
+
+    /// Sets the per-connection hard cap on frame body bytes.
+    #[must_use]
+    pub fn with_max_frame_bytes(mut self, max_frame_bytes: usize) -> Self {
+        self.max_frame_bytes = max_frame_bytes.max(64);
+        self
+    }
+
+    /// Sets the initial data-lane credit window advertised per link.
+    #[must_use]
+    pub fn with_initial_credits(mut self, credits: u32) -> Self {
+        self.initial_credits = credits.max(1);
+        self
+    }
+
+    /// Sets the hard cap on concurrent inbound connections.
+    #[must_use]
+    pub fn with_max_inbound_connections(mut self, max: usize) -> Self {
+        self.max_inbound_connections = max.max(1);
+        self
+    }
+
+    /// Enables or disables per-frame Castagnoli CRC32C trailers.
+    #[must_use]
+    pub const fn with_crc32c(mut self, enabled: bool) -> Self {
+        self.enable_crc32c = enabled;
+        self
+    }
+
+    /// Sets the handshake timeout for incoming and outgoing connections.
+    #[must_use]
+    pub const fn with_handshake_timeout(mut self, timeout: Duration) -> Self {
+        self.handshake_timeout = timeout;
+        self
+    }
+
+    /// Sets the connect timeout for outbound peer links.
+    #[must_use]
+    pub const fn with_connect_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = timeout;
+        self
+    }
+
+    /// Sets the maximum number of transparent `NotOwner` redirect retries per send.
+    #[must_use]
+    pub const fn with_max_route_retries(mut self, retries: u8) -> Self {
+        self.max_route_retries = retries;
+        self
+    }
+}

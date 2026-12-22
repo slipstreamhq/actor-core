@@ -10,7 +10,7 @@ name         = "actor-core"
 readme       = "README.md"
 repository   = "https://github.com/slipstreamhq/actor-core"
 rust-version = "1.92"
-version      = "0.2.2"
+version      = "0.3.0"
 
 [workspace]
 members = [".", "actor-core-macros"]
@@ -18,6 +18,7 @@ exclude = ["verification"]
 
 [features]
 default    = []
+cluster    = []
 macros     = ["dep:actor-core-macros"]
 postcard   = ["dep:postcard", "dep:serde"]
 serde-json = ["dep:serde", "dep:serde_json"]
@@ -36,7 +37,7 @@ raft-core         = { package = "raft-fsm", version = "0.1.0" }
 reliable-delivery = "0.1.0"
 serde             = { version = "1", default-features = false, features = ["alloc", "derive"], optional = true }
 serde_json        = { version = "1", default-features = false, features = ["alloc"], optional = true }
-spin              = { version = "0.9", default-features = false, features = ["mutex", "spin_mutex"] }
+spin              = { version = "0.9", default-features = false, features = ["mutex", "rwlock", "spin_mutex"] }
 swim-core         = { package = "swim-gossip", version = "0.1.0" }
 tablet-topology   = "0.1.0"
 tracing           = { version = "0.1", default-features = false, optional = true }
