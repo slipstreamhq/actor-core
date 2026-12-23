@@ -29,7 +29,7 @@ tracing    = ["dep:tracing"]
 
 [dependencies]
 actor-core-macros = { version = "0.2.0", path = "actor-core-macros", optional = true }
-cluster-core      = { git = "https://github.com/slipstreamhq/cluster-core.git", rev = "5b3bd1c", default-features = false, optional = true }
+cluster-core      = { git = "https://github.com/slipstreamhq/cluster-core.git", rev = "96e7a8e", default-features = false, optional = true }
 crdt-core         = { git = "https://github.com/slipstreamhq/crdt-core.git", rev = "da27f24" }
 credit-flow       = "0.1.0"
 journal-core      = { git = "https://github.com/slipstreamhq/journal-core.git", rev = "1a9ab33" }
