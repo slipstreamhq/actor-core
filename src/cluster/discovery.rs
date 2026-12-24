@@ -2,19 +2,14 @@
 //! directory, and built-in [`StaticSeedDiscovery`].
 
 use alloc::{boxed::Box, collections::BTreeSet, vec::Vec};
-use core::{fmt, future::Future, net::SocketAddr, pin::Pin, time::Duration};
+use core::{fmt, future::Future, net::SocketAddr, pin::Pin};
+
+pub use cluster_core::{DEFAULT_SEED_DISCOVERY_INTERVAL, MAX_DISCOVERED_SEEDS};
 
 use crate::{
     cluster::config::ClusterError,
     sync_loom::{Arc, RwLock},
 };
-
-/// Hard ceiling on total seed addresses retained in a node's seed directory
-/// or returned by a single [`SeedDiscovery::discover`] poll.
-pub const MAX_DISCOVERED_SEEDS: usize = 512;
-
-/// Default periodic refresh interval for [`SeedDiscovery`] polling on Shard 0.
-pub const DEFAULT_SEED_DISCOVERY_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Pluggable asynchronous seed discovery seam for SWIM membership and dynamic
 /// cluster bootstrapping (DNS SRV/A/AAAA, Kubernetes headless services, Consul,
