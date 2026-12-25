@@ -22,16 +22,17 @@ cluster    = ["dep:cluster-core"]
 macros     = ["dep:actor-core-macros"]
 postcard   = ["dep:postcard", "dep:serde"]
 serde-json = ["dep:serde", "dep:serde_json"]
-sim        = []
-std        = ["cluster-core?/std", "trace-core/std"]
-stream     = []
+sim        = ["dep:dst-sim"]
+std        = ["cluster-core?/std", "dst-sim?/std", "trace-core/std", "window-core?/std"]
+stream     = ["dep:window-core"]
 tracing    = ["dep:tracing"]
 
 [dependencies]
 actor-core-macros = { version = "0.2.0", path = "actor-core-macros", optional = true }
-cluster-core      = { git = "https://github.com/slipstreamhq/cluster-core.git", rev = "3d0e640", default-features = false, optional = true }
+cluster-core      = { git = "https://github.com/slipstreamhq/cluster-core.git", rev = "b16b735", default-features = false, optional = true }
 crdt-core         = { git = "https://github.com/slipstreamhq/crdt-core.git", rev = "da27f24" }
 credit-flow       = "0.1.0"
+dst-sim           = { git = "https://github.com/slipstreamhq/dst-sim.git", rev = "2fdc323", default-features = false, optional = true }
 journal-core      = { git = "https://github.com/slipstreamhq/journal-core.git", rev = "1a9ab33" }
 postcard          = { version = "1", default-features = false, features = ["alloc"], optional = true }
 raft-core         = { package = "raft-fsm", git = "https://github.com/slipstreamhq/raft-core.git", rev = "709e90b" }
@@ -43,9 +44,11 @@ swim-core         = { package = "swim-gossip", git = "https://github.com/slipstr
 tablet-topology   = { git = "https://github.com/slipstreamhq/tablet-topology.git", rev = "26ac748" }
 trace-core        = { git = "https://github.com/slipstreamhq/trace-core.git", rev = "6c02a55", default-features = false }
 tracing           = { version = "0.1", default-features = false, optional = true }
+window-core       = { git = "https://github.com/slipstreamhq/window-core.git", rev = "bcfe684", default-features = false, optional = true }
 
 [dev-dependencies]
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+dst-sim   = { git = "https://github.com/slipstreamhq/dst-sim.git", rev = "2fdc323", default-features = false }
 
 [[bench]]
 name              = "core_micro"

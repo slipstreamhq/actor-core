@@ -258,7 +258,7 @@ pub use crate::{
     window::{
         DEFAULT_MAX_ACTIVE_WINDOWS, DropChannel, EventTimeWindowActor,
         MAX_SLIDING_WINDOWS_PER_ITEM, WatermarkStrategy, WindowAggregator, WindowAssigner,
-        WindowBounds, WindowConfig, WindowedOutput,
+        WindowBounds, WindowConfig, WindowEngine, WindowEngineConfig, WindowEvent, WindowedOutput,
     },
 };
 
