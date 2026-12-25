@@ -1075,6 +1075,34 @@ impl ControlPlaneTopologyProvider {
         &self.handle
     }
 
+    /// Synchronizes cached routing state with [`Self::handle`] and returns the current generation.
+    #[inline]
+    pub fn sync_now(&self) -> u64 {
+        self.sync_if_newer();
+        self.cached.read().0
+    }
+
+    /// Synchronizes against [`Self::handle`] and, if the generation advanced past `last_gen`,
+    /// returns `Some((new_gen, next_local_tablets))` for `local_node`.
+    pub(crate) fn poll_local_tablets_if_changed(
+        &self,
+        local_node: NodeId,
+        last_gen: u64,
+    ) -> Option<(u64, BTreeMap<TabletId, ShardId>)> {
+        let latest = self.handle.generation();
+        if latest <= last_gen {
+            return None;
+        }
+        self.sync_if_newer();
+        let guard = self.cached.read();
+        let local: BTreeMap<TabletId, ShardId> = guard
+            .1
+            .local_tablets(local_node)
+            .into_iter()
+            .collect();
+        Some((guard.0, local))
+    }
+
     fn sync_if_newer(&self) {
         let latest_gen = self.handle.generation();
         if self.cached.read().0 >= latest_gen {

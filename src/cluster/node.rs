@@ -22,6 +22,8 @@ use core::{
     time::Duration,
 };
 
+#[cfg(feature = "std")]
+use crate::persistence::{PersistenceConfig, PersistenceId, PersistentActor, PersistentActorAdapter};
 use crate::{
     actor::{Actor, ActorContext},
     actor_ref::{ActorRef, RemoteActorTarget},
@@ -40,9 +42,9 @@ use crate::{
             execute_swim_actions, start_gossip_driver,
         },
         raft::{
-            BootstrapConfig, GossipRingTopologyProvider, RaftClusterConfig, RaftProposalRegistry,
-            RaftTopologyProvider, check_persisted_raft_snapshot, probe_peer_for_raft_leader,
-            propose_direct_to_leader,
+            BootstrapConfig, ControlPlaneTopologyProvider, GossipRingTopologyProvider,
+            RaftClusterConfig, RaftProposalRegistry, RaftTopologyProvider,
+            check_persisted_raft_snapshot, probe_peer_for_raft_leader, propose_direct_to_leader,
         },
         transport::{
             ActiveSession, ExportChunksFuture, InboundSessionRegistry, LocalLoopbackReplySender,
@@ -244,6 +246,146 @@ impl<S: 'static> TabletStateTransfer<S> for NoopTabletStateTransfer {
         _chunk: Vec<u8>,
     ) -> TabletImportFuture<'a> {
         Box::pin(async { Ok(()) })
+    }
+}
+
+/// Peer-to-peer tablet state transfer adapter for per-shard [`crate::local_wal::LocalWal`] +
+/// [`crate::local_wal::LocalSnapshotStore`] persistent actor regions.
+#[cfg(feature = "std")]
+pub struct LocalWalTabletTransfer<B, S, Ext, Match> {
+    extract: Ext,
+    matches_tablet: Match,
+    _marker: PhantomData<fn(&S) -> B>,
+}
+
+#[cfg(feature = "std")]
+impl<B, S, Ext, Match> fmt::Debug for LocalWalTabletTransfer<B, S, Ext, Match> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LocalWalTabletTransfer").finish()
+    }
+}
+
+#[cfg(feature = "std")]
+impl<B, S, Ext, Match> LocalWalTabletTransfer<B, S, Ext, Match>
+where
+    B: crate::local_wal::LocalWalBackend,
+    S: 'static,
+    Ext: for<'a> Fn(
+            &'a S,
+        ) -> (
+            &'a crate::local_wal::LocalWal<B>,
+            &'a crate::local_wal::LocalSnapshotStore<B>,
+        ) + Send
+        + Sync
+        + 'static,
+    Match: Fn(&PersistenceId, TabletId, usize) -> bool + Send + Sync + 'static,
+{
+    /// Creates a [`LocalWalTabletTransfer`] extracting `(&LocalWal<B>, &LocalSnapshotStore<B>)`
+    /// from shard state `S` and matching entities to tablets via `matches_tablet`.
+    pub fn new(extract: Ext, matches_tablet: Match) -> Self {
+        Self {
+            extract,
+            matches_tablet,
+            _marker: PhantomData,
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+impl<B, S, Ext, Match> TabletStateTransfer<S> for LocalWalTabletTransfer<B, S, Ext, Match>
+where
+    B: crate::local_wal::LocalWalBackend,
+    S: 'static,
+    Ext: for<'a> Fn(
+            &'a S,
+        ) -> (
+            &'a crate::local_wal::LocalWal<B>,
+            &'a crate::local_wal::LocalSnapshotStore<B>,
+        ) + Send
+        + Sync
+        + 'static,
+    Match: Fn(&PersistenceId, TabletId, usize) -> bool + Send + Sync + 'static,
+{
+    fn export_tablet<'a>(
+        &'a self,
+        state: &'a S,
+        tablet: TabletId,
+        num_tablets: usize,
+        max_chunk_bytes: usize,
+    ) -> TabletExportFuture<'a> {
+        Box::pin(async move {
+            let (wal, snapshots) = (self.extract)(state);
+            let exported_snaps = snapshots
+                .export_matching_snapshots(|pid| (self.matches_tablet)(pid, tablet, num_tablets))
+                .await
+                .map_err(|err| format!("snapshot export failed: {err}"))?;
+
+            let mut snap_seq_by_pid: BTreeMap<String, u64> = BTreeMap::new();
+            for snap in &exported_snaps {
+                snap_seq_by_pid.insert(snap.persistence_id.clone(), snap.seq_nr);
+            }
+
+            let raw_wal_entities = wal
+                .export_matching_entities(|pid| (self.matches_tablet)(pid, tablet, num_tablets))
+                .await
+                .map_err(|err| format!("WAL export failed: {err}"))?;
+
+            let mut seen_pids = alloc::collections::BTreeSet::new();
+            let mut wal_entities = Vec::with_capacity(raw_wal_entities.len());
+            for mut ent in raw_wal_entities {
+                seen_pids.insert(ent.persistence_id.clone());
+                let snap_seq = snap_seq_by_pid
+                    .get(&ent.persistence_id)
+                    .copied()
+                    .unwrap_or(0);
+                let effective_deleted_to = ent.deleted_to.max(snap_seq);
+                ent.deleted_to = effective_deleted_to;
+                ent.events.retain(|ev| ev.seq_nr > effective_deleted_to);
+                wal_entities.push(ent);
+            }
+
+            for (pid, snap_seq) in snap_seq_by_pid {
+                if !seen_pids.contains(&pid) && snap_seq > 0 {
+                    wal_entities.push(crate::remote::TabletWalEntityTransfer {
+                        persistence_id: pid,
+                        deleted_to: snap_seq,
+                        events: Vec::new(),
+                    });
+                }
+            }
+
+            crate::remote::pack_tablet_state_batches(exported_snaps, wal_entities, max_chunk_bytes)
+                .map_err(|err| format!("tablet state batch pack failed: {err}"))
+        })
+    }
+
+    fn import_tablet_chunk<'a>(
+        &'a self,
+        state: &'a S,
+        _tablet: TabletId,
+        chunk: Vec<u8>,
+    ) -> TabletImportFuture<'a> {
+        Box::pin(async move {
+            let batch = crate::remote::decode_tablet_state_batch(&chunk)
+                .map_err(|err| format!("tablet state batch decode failed: {err}"))?;
+            let (wal, snapshots) = (self.extract)(state);
+            for snap in batch.snapshots {
+                let pid = PersistenceId::try_new(snap.persistence_id)
+                    .map_err(|err| format!("invalid snapshot persistence id: {err}"))?;
+                snapshots
+                    .import_raw(&pid, snap.seq_nr, snap.timestamp_ns, &snap.payload)
+                    .await
+                    .map_err(|err| format!("snapshot import failed: {err}"))?;
+            }
+            for ent in batch.wal_entities {
+                let pid = PersistenceId::try_new(ent.persistence_id)
+                    .map_err(|err| format!("invalid WAL persistence id: {err}"))?;
+                wal.import_entity_state(&pid, ent.deleted_to, ent.events)
+                    .await
+                    .map_err(|err| format!("WAL import failed: {err}"))?;
+            }
+            Ok(())
+        })
     }
 }
 
@@ -2806,6 +2948,156 @@ impl<R: GatedActorRuntime, D: ClusterDriver<R>> ClusterNodeCore<R, D> {
         let topo: Arc<dyn TopologyProvider> = provider.clone();
         *self.ctx.primary_topology.write() = Some(topo);
         provider
+    }
+
+    /// Attaches a live [`ControlPlaneTopologyProvider`] backed by a
+    /// [`cluster_core::SharedTopologyHandle`] (from [`cluster_core::ControlPlaneDriver`])
+    /// and drives automatic local tablet drain/activation across all clustered regions
+    /// whenever the control-plane topology generation advances.
+    pub fn start_control_plane_topology(
+        &self,
+        handle: cluster_core::SharedTopologyHandle,
+        sync_interval: Duration,
+    ) -> Arc<ControlPlaneTopologyProvider> {
+        let provider = Arc::new(ControlPlaneTopologyProvider::new(handle));
+        let topo: Arc<dyn TopologyProvider> = provider.clone();
+        *self.ctx.primary_topology.write() = Some(topo);
+
+        let local_node = self.node_id();
+        let interval = sync_interval.max(Duration::from_millis(5));
+        let watch_provider = Arc::clone(&provider);
+        let ctx = Arc::clone(&self.ctx);
+        let invoker = self.ctx.invoker.clone();
+
+        let _ = invoker.try_exec_on_shard(ShardId::LOCAL, move |sys| {
+            let rt = sys.runtime().clone();
+            let sleep_rt = rt.clone();
+            rt.spawn_local(async move {
+                let mut last_gen = watch_provider.sync_now();
+                let mut prev_local: BTreeMap<TabletId, ShardId> = watch_provider
+                    .current_table()
+                    .local_tablets(local_node)
+                    .into_iter()
+                    .collect();
+
+                while !ctx.shutdown.is_triggered() {
+                    if crate::cluster::framing::race_shutdown(
+                        sleep_rt.sleep(interval),
+                        &ctx.shutdown,
+                        None,
+                    )
+                    .await
+                    .is_none()
+                    {
+                        break;
+                    }
+                    if ctx.shutdown.is_triggered() {
+                        break;
+                    }
+                    if let Some((next_gen, next_local)) =
+                        watch_provider.poll_local_tablets_if_changed(local_node, last_gen)
+                    {
+                        // Drain tablets we lost OR tablets that moved to a different local shard.
+                        let mut to_drain = Vec::new();
+                        for (&tablet, &old_shard) in &prev_local {
+                            if next_local.get(&tablet) != Some(&old_shard) {
+                                to_drain.push(tablet);
+                            }
+                        }
+                        let mut to_activate = Vec::new();
+                        for (&tablet, &new_shard) in &next_local {
+                            if prev_local.get(&tablet) != Some(&new_shard) {
+                                to_activate.push((tablet, new_shard));
+                            }
+                        }
+
+                        for tablet in to_drain {
+                            ctx.regions.drain_tablet_all_regions(tablet).await;
+                        }
+                        for (tablet, shard) in to_activate {
+                            ctx.regions.activate_tablet_all_regions(tablet, shard).await;
+                        }
+
+                        last_gen = next_gen;
+                        prev_local = next_local;
+                    }
+                }
+            });
+        });
+
+        provider
+    }
+
+    /// Starts a masterless clustered event-sourced [`PersistentActor`] region backed
+    /// transparently by per-shard [`crate::local_wal::LocalWalBundle<B>`] and
+    /// [`LocalWalTabletTransfer`].
+    #[cfg(feature = "std")]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_persistent_region<B, Id, Tell, Req, Resp, P, C, InitErr, BF, BFut, F>(
+        &self,
+        region_name: &str,
+        topology: Arc<dyn TopologyProvider>,
+        entity_config: EntityConfig,
+        persistence_config: PersistenceConfig,
+        codec: C,
+        bundle_init: BF,
+        factory: F,
+    ) -> Result<
+        ClusteredShardRegion<Id, RemoteMessage<Tell, Req, Resp>, C, EnvelopeRemoteCodec<C>, R, D>,
+        ClusterError,
+    >
+    where
+        B: crate::local_wal::LocalWalBackend,
+        Id: Ord + Hash + fmt::Display + core::str::FromStr + Clone + Send + Sync + 'static,
+        Tell: Send + 'static,
+        Req: Send + 'static,
+        Resp: Send + 'static,
+        P: PersistentActor<Command = RemoteMessage<Tell, Req, Resp>>,
+        C: Codec<Id>
+            + Codec<Tell>
+            + Codec<Req>
+            + Codec<Resp>
+            + Codec<P::Event>
+            + Codec<P::State>
+            + Clone
+            + Send
+            + Sync
+            + 'static,
+        InitErr: fmt::Display + Send + 'static,
+        BFut: Future<Output = Result<crate::local_wal::LocalWalBundle<B>, InitErr>> + 'static,
+        BF: Fn(ActorSystem<R>) -> BFut + Send + Sync + 'static,
+        F: Fn(&Id) -> P + Send + Sync + 'static,
+    {
+        let prefix = format!("{region_name}:");
+        let transfer = LocalWalTabletTransfer::new(
+            |bundle: &crate::local_wal::LocalWalBundle<B>| (bundle.wal(), bundle.snapshots()),
+            move |pid: &PersistenceId, tablet: TabletId, num_tablets: usize| {
+                pid.as_str()
+                    .strip_prefix(&prefix)
+                    .and_then(|raw| raw.parse::<Id>().ok())
+                    .is_some_and(|id| {
+                        HashPartitioner.shard_for(&id, num_tablets).as_usize()
+                            == tablet.as_usize()
+                    })
+            },
+        );
+        let codec_for_factory = codec.clone();
+        self.start_clustered_region_with_state_transfer(
+            RegionId::from_name(region_name),
+            topology,
+            entity_config,
+            HashPartitioner,
+            codec.clone(),
+            EnvelopeRemoteCodec::new(codec),
+            bundle_init,
+            move |id: &Id, bundle: &crate::local_wal::LocalWalBundle<B>| {
+                let journal = bundle.typed_journal::<P::Event, C>(codec_for_factory.clone());
+                let snaps = bundle.typed_snapshots::<P::State, C>(codec_for_factory.clone());
+                PersistentActorAdapter::new(factory(id), journal, snaps, persistence_config)
+            },
+            transfer,
+        )
+        .await
     }
 
     /// Starts a masterless clustered [`ShardRegion`] using [`HashPartitioner`].

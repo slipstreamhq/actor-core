@@ -1,13 +1,13 @@
 //! Pluggable `#![no_std]` cluster seed discovery ([`SeedDiscovery`]), dynamic seed
-//! directory, and built-in [`StaticSeedDiscovery`].
+//! directory, built-in [`StaticSeedDiscovery`], and runtime-agnostic [`DnsSeedDiscovery`].
 
-use alloc::{boxed::Box, collections::BTreeSet, vec::Vec};
+use alloc::{boxed::Box, collections::BTreeSet, string::String, vec::Vec};
 use core::{fmt, future::Future, net::SocketAddr, pin::Pin};
 
 pub use cluster_core::{DEFAULT_SEED_DISCOVERY_INTERVAL, MAX_DISCOVERED_SEEDS};
 
 use crate::{
-    cluster::config::ClusterError,
+    cluster::config::{ClusterError, ClusterIoError},
     sync_loom::{Arc, RwLock},
 };
 
@@ -54,6 +54,110 @@ impl SeedDiscovery for StaticSeedDiscovery {
     ) -> Pin<Box<dyn Future<Output = Result<Vec<SocketAddr>, ClusterError>> + '_>> {
         let addrs = self.addrs.clone();
         Box::pin(async move { Ok(addrs) })
+    }
+}
+
+/// Boxed local future returned by [`AsyncDnsResolver::lookup_host`].
+pub type DnsLookupFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Vec<SocketAddr>, ClusterIoError>> + 'a>>;
+
+/// Runtime-specific asynchronous `host:port` resolver driving [`DnsSeedDiscovery`].
+pub trait AsyncDnsResolver: fmt::Debug + Send + Sync + 'static {
+    /// Resolves a `host:port` target string into one or more socket addresses.
+    fn lookup_host<'a>(&'a self, target: &'a str) -> DnsLookupFuture<'a>;
+}
+
+/// Runtime-agnostic DNS [`SeedDiscovery`] resolving one or more `host:port` endpoints
+/// through any [`AsyncDnsResolver`] (e.g., Glommio `io_uring`, Tokio, or bare-metal UDP DNS).
+#[derive(Clone, Debug)]
+pub struct DnsSeedDiscovery<R> {
+    targets: Vec<String>,
+    resolver: R,
+}
+
+impl<R: Default> DnsSeedDiscovery<R> {
+    /// Creates a [`DnsSeedDiscovery`] for the given `host:port` target strings using `R::default()`.
+    pub fn new<I, S>(targets: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self::with_resolver(targets, R::default())
+    }
+}
+
+impl<R> DnsSeedDiscovery<R> {
+    /// Creates a [`DnsSeedDiscovery`] for the given `host:port` target strings using `resolver`.
+    pub fn with_resolver<I, S>(targets: I, resolver: R) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let mut unique = BTreeSet::new();
+        for target in targets {
+            let s = target.into();
+            if !s.is_empty() && unique.len() < MAX_DISCOVERED_SEEDS {
+                unique.insert(s);
+            }
+        }
+        Self {
+            targets: unique.into_iter().collect(),
+            resolver,
+        }
+    }
+
+    /// Returns the configured `host:port` DNS target strings.
+    #[inline]
+    pub fn targets(&self) -> &[String] {
+        &self.targets
+    }
+
+    /// Borrows the underlying [`AsyncDnsResolver`].
+    #[inline]
+    pub const fn resolver(&self) -> &R {
+        &self.resolver
+    }
+}
+
+impl<R: AsyncDnsResolver> SeedDiscovery for DnsSeedDiscovery<R> {
+    fn discover(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<SocketAddr>, ClusterError>> + '_>> {
+        Box::pin(async move {
+            if self.targets.is_empty() {
+                return Ok(Vec::new());
+            }
+            let mut resolved = BTreeSet::new();
+            let mut last_err: Option<ClusterIoError> = None;
+            for target in &self.targets {
+                if let Ok(addr) = target.parse::<SocketAddr>() {
+                    if resolved.len() < MAX_DISCOVERED_SEEDS {
+                        resolved.insert(addr);
+                    }
+                    continue;
+                }
+                match self.resolver.lookup_host(target.as_str()).await {
+                    Ok(addrs) => {
+                        for addr in addrs {
+                            if resolved.len() >= MAX_DISCOVERED_SEEDS {
+                                break;
+                            }
+                            resolved.insert(addr);
+                        }
+                    }
+                    Err(err) => {
+                        last_err = Some(err);
+                    }
+                }
+            }
+            if !resolved.is_empty() {
+                Ok(resolved.into_iter().collect())
+            } else if let Some(err) = last_err {
+                Err(ClusterError::Io(err))
+            } else {
+                Ok(Vec::new())
+            }
+        })
     }
 }
 

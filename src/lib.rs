@@ -25,6 +25,8 @@ pub mod id;
 #[cfg(kani)]
 mod kani_proofs;
 pub mod lambda;
+#[cfg(feature = "std")]
+pub mod local_wal;
 pub mod mailbox;
 pub mod observer;
 #[cfg(feature = "std")]
@@ -262,6 +264,11 @@ pub use crate::{
 
 #[cfg(feature = "std")]
 pub use crate::{
+    local_wal::{
+        LocalOffsetStore, LocalReminderStore, LocalSnapshotStore, LocalWal, LocalWalBackend,
+        LocalWalBundle, LocalWalFuture, SyncPolicy, TypedSnapshotStore, TypedWalJournal,
+        WalConfig, WalMetrics, WalRecoveryStats,
+    },
     panic::StdPanicBoundary,
     trace::{TraceScopeGuard, enter_trace_context, with_trace_context},
 };
@@ -977,6 +984,133 @@ mod nostd_shared_tests {
                 .await
                 .unwrap();
             assert_eq!(raft.num_tablets(), 4);
+
+            // Exercise ClusterNodeConfig + SupportsTlsTransport / SupportsQuicTransport + DnsSeedDiscovery.
+            #[derive(Clone, Debug, Default, PartialEq, Eq)]
+            enum MockTransport {
+                #[default]
+                Tcp,
+                Tls(u32),
+                Quic(u16),
+            }
+            impl crate::cluster::SupportsTlsTransport<u32> for MockTransport {
+                fn from_tls(tls: u32) -> Self {
+                    Self::Tls(tls)
+                }
+            }
+            impl crate::cluster::SupportsQuicTransport<u16> for MockTransport {
+                fn from_quic(quic: u16) -> Self {
+                    Self::Quic(quic)
+                }
+            }
+            let (core_cfg, tr) = crate::cluster::ClusterNodeConfig::<MockTransport>::new(
+                NodeId(7),
+                listen_addr,
+            )
+            .with_cluster_id(99)
+            .with_tls(443)
+            .with_quic(8443)
+            .with_zone("az-1")
+            .with_label("role", "worker")
+            .into_core_and_transport();
+            assert_eq!(core_cfg.cluster_id, 99);
+            assert_eq!(core_cfg.zone.as_deref(), Some("az-1"));
+            assert_eq!(tr, MockTransport::Quic(8443));
+
+            #[derive(Debug, Default)]
+            struct MockDns;
+            impl crate::cluster::AsyncDnsResolver for MockDns {
+                fn lookup_host<'a>(
+                    &'a self,
+                    target: &'a str,
+                ) -> crate::cluster::DnsLookupFuture<'a> {
+                    Box::pin(async move {
+                        if target == "seed.local:9000" {
+                            Ok(alloc::vec![SocketAddr::new(
+                                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                                9000
+                            )])
+                        } else {
+                            Err(ClusterIoError::new(
+                                ClusterIoErrorKind::NotFound,
+                                "nxdomain",
+                            ))
+                        }
+                    })
+                }
+            }
+            let dns = crate::cluster::DnsSeedDiscovery::<MockDns>::new([
+                "127.0.0.1:9001",
+                "seed.local:9000",
+                "bad.invalid:9002",
+                "",
+            ]);
+            let resolved = crate::cluster::SeedDiscovery::discover(&dns).await.unwrap();
+            assert_eq!(
+                resolved,
+                alloc::vec![
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9000),
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9001),
+                ]
+            );
+            let fail_dns = crate::cluster::DnsSeedDiscovery::<MockDns>::new(["bad.invalid:9002"]);
+            assert!(crate::cluster::SeedDiscovery::discover(&fail_dns).await.is_err());
+
+            // Exercise ControlPlaneTopologyProvider live tablet drain/activation via SharedTopologyHandle.
+            let initial_table = cluster_core::TabletTable::round_robin(
+                2,
+                &[(NodeId(1), 1)],
+                RouteEpoch(1),
+            );
+            let handle = cluster_core::SharedTopologyHandle::new(1, initial_table);
+            let cp_topo =
+                node.start_control_plane_topology(handle.clone(), Duration::from_millis(5));
+            assert_eq!(cp_topo.num_tablets(), 2);
+            assert_eq!(cp_topo.owner(TabletId(0)).unwrap().node, NodeId(1));
+
+            let cp_region = node
+                .start_clustered_region_with_topology(
+                    RegionId::from_name("cp-entities"),
+                    cp_topo.clone(),
+                    EntityConfig::default(),
+                    HashPartitioner,
+                    U64Codec,
+                    PlainRemoteCodec(U64Codec),
+                    |_sys| async { Ok::<(), ClusterError>(()) },
+                    |_id: &u64, _st: &()| {
+                        FnActor::new(|_msg: u64, _ctx: &mut FnContext<u64>| {
+                            Ok::<_, core::convert::Infallible>(())
+                        })
+                    },
+                )
+                .await
+                .unwrap();
+
+            // Send to entity owned locally under gen 1.
+            cp_region.tell(0u64, 123u64).await.unwrap();
+
+            // Migrate all tablets to Node 2 in gen 2 -> watcher must drain Node 1's local tablets.
+            let away_table = cluster_core::TabletTable::round_robin(
+                2,
+                &[(NodeId(2), 1)],
+                RouteEpoch(2),
+            );
+            handle.publish(2, away_table);
+            rt.sleep(Duration::from_millis(15)).await;
+            assert_eq!(cp_topo.generation(), 2);
+            assert_eq!(cp_topo.owner(TabletId(0)).unwrap().node, NodeId(2));
+
+            // Move tablets back to Node 1 in gen 3 -> watcher must re-activate Node 1's local tablets.
+            let back_table = cluster_core::TabletTable::round_robin(
+                2,
+                &[(NodeId(1), 1)],
+                RouteEpoch(3),
+            );
+            handle.publish(3, back_table);
+            rt.sleep(Duration::from_millis(15)).await;
+            assert_eq!(cp_topo.generation(), 3);
+            assert_eq!(cp_topo.owner(TabletId(0)).unwrap().node, NodeId(1));
+            cp_region.tell(0u64, 456u64).await.unwrap();
 
             // Clean shutdown.
             node.shutdown().await;

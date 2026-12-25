@@ -33,13 +33,15 @@ pub use cluster_core::{
 pub use self::{
     config::{
         ClusterCoreConfig, ClusterError, ClusterIoError, ClusterIoErrorKind, ClusterMetrics,
+        ClusterNodeConfig, DefaultClusterKeepalive, SupportsQuicTransport, SupportsTlsTransport,
         TcpKeepalive,
     },
     crdt::MAX_CRDT_KEYS_PER_NODE,
     direct::{ClusterGroupRouter, RemoteLinkHandle},
     discovery::{
-        DEFAULT_SEED_DISCOVERY_INTERVAL, MAX_DISCOVERED_SEEDS, SeedDirectory, SeedDiscovery,
-        SharedSeedDiscovery, StaticSeedDiscovery, resolve_advertise_addr,
+        AsyncDnsResolver, DEFAULT_SEED_DISCOVERY_INTERVAL, DnsLookupFuture, DnsSeedDiscovery,
+        MAX_DISCOVERED_SEEDS, SeedDirectory, SeedDiscovery, SharedSeedDiscovery,
+        StaticSeedDiscovery, resolve_advertise_addr,
     },
     driver::{
         ClusterDriver, DialFuture, InMemoryRaftStateStorage, NoopRaftStateStorage, RaftStateStorage,
@@ -71,4 +73,4 @@ pub use self::{
 };
 
 #[cfg(feature = "std")]
-pub use self::config::default_node_epoch;
+pub use self::{config::default_node_epoch, node::LocalWalTabletTransfer};
